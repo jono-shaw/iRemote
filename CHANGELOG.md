@@ -23,6 +23,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Setup now says to run `brew install whisper-cpp opus`. iRemote compiles its Opus decoder against libopus on first use, and `whisper-cpp` doesn't depend on it, so on a Mac without it dictation produced no text.
 - Gatekeeper: on macOS 15 and later, right-click → Open no longer opens an app that isn't notarized. The README now describes System Settings → Privacy & Security → Open Anyway.
 - The README describes the admin-password prompt and what the helper installs; PRIVACY.md lists the new paths and the uninstall commands.
+- Apple's Bluetooth Logging Profile removes itself 3 days after it is installed (its consent text and `DurationUntilRemoval` say so). The README now says this and how to reinstall it, and PRIVACY.md quotes what Apple says the profile does and doesn't log, replacing an earlier line that said keyboard traffic is captured.
 
 ### Fixed
 
