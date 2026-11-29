@@ -8,6 +8,22 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Security
+
+- **The capture helper could be used to get root without a password.** The helper that runs PacketLogger as root (installed with a NOPASSWD sudoers entry) checked its folder argument only by prefix, so a path such as `/tmp/iremote-window-x/../../usr/local/bin` passed, and `stop` then ran `chown -R` on it as root. It also ran whichever PacketLogger iRemote found, including one in `~/Downloads` that the user's account can overwrite. Any program running as the user could use either to run code as root. Helper version 2:
+  - accepts only `/tmp/iremote-<kind>-<id>` folders, one level deep, letters, digits and hyphens only;
+  - takes ownership of the folder while PacketLogger writes to it, never runs `chown -R`, and hands back only the two files it wrote;
+  - trusts the pid file only inside a folder it owns, and only signals a process that is PacketLogger;
+  - runs a root-owned copy of PacketLogger in `/Library/PrivilegedHelperTools/iremote-packetlogger/`, made at install time and checked against Apple's signature;
+  - lives at `/Library/PrivilegedHelperTools/iremote-capture-helper` (the old `/usr/local/bin` copy is removed), checks the new sudoers entry before putting it in place, and leaves the capture readable only by your account.
+  Existing installs are replaced the next time iRemote starts capturing, which asks for your admin password once.
+
+### Documentation
+
+- Setup now says to run `brew install whisper-cpp opus`. iRemote compiles its Opus decoder against libopus on first use, and `whisper-cpp` doesn't depend on it, so on a Mac without it dictation produced no text.
+- Gatekeeper: on macOS 15 and later, right-click → Open no longer opens an app that isn't notarized. The README now describes System Settings → Privacy & Security → Open Anyway.
+- The README describes the admin-password prompt and what the helper installs; PRIVACY.md lists the new paths and the uninstall commands.
+
 ### Fixed
 
 - **Voice never starting on the Siri Remote A1513** ([#1](https://github.com/jono-shaw/iRemote/issues/1)). The A1513 (2015, PID `0x0266`) only arms its microphone when Siri is held; it streams once the host writes feature report `0x98 = 1`, which an Apple TV sends and macOS does not. iRemote now sends it on every Siri press. The A1962 (PID `0x026D`) streams without it and is unaffected.
