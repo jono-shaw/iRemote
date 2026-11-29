@@ -43,6 +43,9 @@ enum ButtonReportParser {
         case 0x00CD: return "Play/Pause"
         case 0x00E9: return "Volume +"
         case 0x00EA: return "Volume −"
+        // The 1st-gen remote's mic button can arrive as Voice Command
+        // instead of AC Search, depending on the macOS driver.
+        case 0x00CF: return "Search/Siri"
         case 0x0221: return "Search/Siri"
         case 0x0223: return "Home"
         case 0x029D: return "AC AppCntl Cfg"

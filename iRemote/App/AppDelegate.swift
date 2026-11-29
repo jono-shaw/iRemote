@@ -19,7 +19,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         let menuBar = MenuBarController()
         self.menuBar = menuBar
-        menuBar.appendLog("iRemote v0.6 - Siri Remote mic")
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev"
+        menuBar.appendLog("iRemote v\(version) - Siri Remote mic")
         menuBar.appendLog("log: \(MenuBarController.logFilePath.path)")
 
         let remote = RemoteDictationService()
@@ -179,6 +180,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard text.hasPrefix("Search/Siri") else { return }
 
         if text.contains("↓") {
+            requestRemoteVoiceStream(trigger: "HID Siri")
             let hasFrames = remote?.setRemoteMicButtonDown(true) ?? false
             if listenerRunning || hasFrames {
                 menuBar?.setStatus(.recording)
@@ -200,7 +202,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// was part of that press.
     private var lastBLEButtonPress: UInt8 = 0
 
+    /// Siri/mic bit in the BLE button bitmap.
+    private static let bleSiriBit: UInt8 = 0x10
+
+    /// Tells the remote to start streaming its mic. The A1513 needs this
+    /// on every Siri press; the A1962 ignores it (see SiriRemoteModel).
+    private func requestRemoteVoiceStream(trigger: String) {
+        guard listenerRunning, let hidManager else { return }
+        hidManager.requestVoiceStream(trigger: trigger) { [weak self] line in
+            self?.menuBar?.appendLog(line)
+        }
+    }
+
     private func handleRemoteBLEButton(code: UInt8) {
+        if code & Self.bleSiriBit != 0, lastBLEButtonPress & Self.bleSiriBit == 0 {
+            // The HID Siri edge normally gets here first; this covers
+            // remotes whose Siri key does not reach the HID stack.
+            requestRemoteVoiceStream(trigger: "BLE Siri")
+        }
         if code == 0x00 {
             let released = lastBLEButtonPress
             lastBLEButtonPress = 0
@@ -393,8 +412,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let processedWavPath = result.processedWavPath {
             menuBar?.appendLog("Voice WAV: \(processedWavPath)")
         }
-        if result.opusFrameCount > 0 {
-            menuBar?.appendLog("Opus frames: \(result.opusFrameCount)")
+        if result.voiceFrameCount > 0 {
+            let codec = result.voiceCodec?.rawValue ?? "voice"
+            menuBar?.appendLog("Voice frames: \(result.voiceFrameCount) (\(codec))")
         }
         if injectResults {
             if injector?.hasAccessibility() == true {

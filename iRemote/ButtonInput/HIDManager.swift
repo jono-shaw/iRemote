@@ -31,6 +31,34 @@ struct HIDEvent: CustomStringConvertible {
     }
 }
 
+/// The 1st-generation Siri Remote models iRemote supports. Both speak the
+/// same BLE protocol on ATT handle 0x0023 (buttons, touchpad and voice) but
+/// differ in how the microphone works:
+///
+/// - `0x0266` A1513 (2015, Apple TV HD): voice is Speex wideband in 82-byte
+///   notifications, and holding Siri only *arms* the mic. Nothing streams
+///   until the host writes feature report `0x98 = 0x01` (what an Apple TV
+///   sends on Siri-down). macOS never sends it.
+/// - `0x026D` A1962 (2017, Apple TV 4K): voice is Opus in 101-byte
+///   notifications and the remote starts streaming on its own.
+///
+/// Over Bluetooth, macOS reports these remotes with the Bluetooth SIG vendor
+/// ID for Apple (`0x004C`), not the USB vendor ID (`0x05AC`).
+enum SiriRemoteModel {
+    static let a1513ProductID = 0x0266
+    static let a1962ProductID = 0x026D
+    static let productIDs = [a1513ProductID, a1962ProductID]
+    static let vendorIDs = [0x004C, 0x05AC]
+
+    static func name(forProductID pid: Int) -> String {
+        switch pid {
+        case a1513ProductID: return "Siri Remote A1513"
+        case a1962ProductID: return "Siri Remote A1962"
+        default: return String(format: "Siri Remote PID 0x%04X", pid)
+        }
+    }
+}
+
 /// Path A foundation: surface every paired Apple-vendor HID device,
 /// emit ButtonEvents for parsed HID values, and (for diagnostic builds)
 /// dump raw input reports including any custom Report IDs that may
@@ -56,10 +84,19 @@ final class HIDManager {
 
     private final class PerDevice {
         let device: IOHIDDevice
+        let productID: Int
+        let usagePage: Int
+        let usage: Int
+        let maxFeatureReportSize: Int
         let reportBuffer: UnsafeMutablePointer<UInt8>
         let reportBufferSize: Int
-        init(device: IOHIDDevice, bufferSize: Int) {
+        init(device: IOHIDDevice, productID: Int, usagePage: Int, usage: Int,
+             maxFeatureReportSize: Int, bufferSize: Int) {
             self.device = device
+            self.productID = productID
+            self.usagePage = usagePage
+            self.usage = usage
+            self.maxFeatureReportSize = maxFeatureReportSize
             self.reportBufferSize = bufferSize
             self.reportBuffer = .allocate(capacity: bufferSize)
         }
@@ -68,16 +105,28 @@ final class HIDManager {
         }
     }
 
+    /// SetReport is a GATT write round trip, so it runs off the main thread.
+    private let reportQueue = DispatchQueue(label: "iRemote.HIDManager.reports", qos: .userInitiated)
+    private var lastVoiceStreamRequest: TimeInterval = 0
+
     init(onEvent: @escaping (HIDEvent) -> Void) {
         self.manager = IOHIDManagerCreate(kCFAllocatorDefault, IOOptionBits(kIOHIDOptionsTypeNone))
         self.onEvent = onEvent
     }
 
     func start() throws {
-        // Match Apple vendor; we filter further inside the matched callback so we
-        // also notice unexpected Apple devices instead of silently missing them.
-        let matching: [String: Any] = [kIOHIDVendorIDKey: 0x05AC]
-        IOHIDManagerSetDeviceMatching(manager, matching as CFDictionary)
+        // Match only the Siri Remote product IDs. Matching the whole Apple
+        // vendor would also open the Mac's keyboards and trackpads (which
+        // needs Input Monitoring) and could send remote-only reports to them.
+        // Bluetooth remotes report vendor 0x004C. 0x05AC is what iRemote
+        // matched before, kept so nothing that matched then stops matching.
+        var matching: [[String: Any]] = []
+        for vendorID in SiriRemoteModel.vendorIDs {
+            for productID in SiriRemoteModel.productIDs {
+                matching.append([kIOHIDVendorIDKey: vendorID, kIOHIDProductIDKey: productID])
+            }
+        }
+        IOHIDManagerSetDeviceMatchingMultiple(manager, matching as CFArray)
 
         let ctx = Unmanaged.passUnretained(self).toOpaque()
 
@@ -94,9 +143,89 @@ final class HIDManager {
         IOHIDManagerScheduleWithRunLoop(manager, CFRunLoopGetMain(), CFRunLoopMode.defaultMode.rawValue)
 
         let result = IOHIDManagerOpen(manager, IOOptionBits(kIOHIDOptionsTypeNone))
-        guard result == kIOReturnSuccess else {
+        // "Not permitted" means at least one remote interface needs Input
+        // Monitoring. The others (including the vendor interface used for
+        // the voice-stream request) still open, so keep running.
+        guard result == kIOReturnSuccess || result == kIOReturnNotPermitted else {
             throw HIDManagerError.openFailed(result)
         }
+        if result == kIOReturnNotPermitted {
+            onEvent(HIDEvent(kind: .connected, text: "some interfaces need Input Monitoring (System Settings → Privacy & Security)"))
+        }
+    }
+
+    /// Asks the connected remote to start streaming its microphone, the
+    /// way an Apple TV does when Siri goes down: a write of feature
+    /// report `0x98` with value `0x01` to the remote's "keyhole" Feature
+    /// characteristic (ATT handle 0x001D on the wire). The A1513 needs it,
+    /// otherwise holding Siri only arms the mic and nothing is sent. The
+    /// A1962 already streams by itself, and the request is a no-op there.
+    ///
+    /// Captures of macOS's remote driver show it writing the caller's buffer
+    /// to the characteristic as is, so the buffer is `[report id, value]`.
+    /// The report ID argument is 0x98 first;
+    /// if the transport rejects an ID it does not list, the 0xFF ID that
+    /// macOS assigns to the remote's feature report is tried with the same
+    /// bytes. The first write that succeeds wins.
+    func requestVoiceStream(trigger: String, completion: @escaping (String) -> Void) {
+        let now = ProcessInfo.processInfo.systemUptime
+        // The HID Siri edge and the sniffed BLE button report describe the
+        // same press; collapse them into one request.
+        guard now - lastVoiceStreamRequest > 0.5 else { return }
+        lastVoiceStreamRequest = now
+
+        let candidates = voiceStreamCandidates()
+        guard !candidates.isEmpty else {
+            completion("Voice stream request (\(trigger)) skipped: no Siri Remote HID interface is open")
+            return
+        }
+
+        let work = candidates.map { entry in
+            (device: entry.device,
+             label: String(format: "%@, page 0x%04X usage 0x%02X",
+                           SiriRemoteModel.name(forProductID: entry.productID),
+                           entry.usagePage, entry.usage))
+        }
+        reportQueue.async {
+            var failures: [String] = []
+            for candidate in work {
+                for reportID in [CFIndex(0x98), CFIndex(0xFF)] {
+                    var bytes: [UInt8] = [0x98, 0x01]
+                    let result = IOHIDDeviceSetReport(
+                        candidate.device,
+                        kIOHIDReportTypeFeature,
+                        reportID,
+                        &bytes,
+                        bytes.count
+                    )
+                    if result == kIOReturnSuccess {
+                        let line = "Voice stream request (\(trigger)) sent to \(candidate.label)"
+                        DispatchQueue.main.async { completion(line) }
+                        return
+                    }
+                    failures.append(String(format: "%@ id 0x%02lX → 0x%08X",
+                                           candidate.label, reportID, UInt32(bitPattern: result)))
+                }
+            }
+            let line = "Voice stream request (\(trigger)) failed: " + failures.joined(separator: "; ")
+            DispatchQueue.main.async { completion(line) }
+        }
+    }
+
+    /// Interfaces that can carry the feature write, best first. The raw
+    /// HID-over-GATT collection (vendor page 0xFF00, usage 0x0B) holds the
+    /// remote's only Feature report, so it goes first.
+    private func voiceStreamCandidates() -> [PerDevice] {
+        perDevice.values
+            .filter { $0.maxFeatureReportSize >= 2 || $0.maxFeatureReportSize == 0 }
+            .sorted { lhs, rhs in
+                func rank(_ e: PerDevice) -> Int {
+                    if e.usagePage == 0xFF00 && e.usage == 0x0B { return 0 }
+                    if e.usagePage == 0xFF00 { return 1 }
+                    return e.maxFeatureReportSize >= 2 ? 2 : 3
+                }
+                return rank(lhs) < rank(rhs)
+            }
     }
 
     // MARK: - Match / Remove
@@ -106,15 +235,31 @@ final class HIDManager {
         let pid = intProp(device, kIOHIDProductIDKey) ?? 0
         let vid = intProp(device, kIOHIDVendorIDKey) ?? 0
 
-        guard isLikelySiriRemote(name: name, pid: pid) else {
+        guard isLikelySiriRemote(pid: pid) else {
             // Helpful for diagnosing matching issues, but quiet on the menu.
             NSLog("HIDManager ignoring non-remote: name=%@ vid=0x%04x pid=0x%04x", name, vid, pid)
             return
         }
 
-        onEvent(HIDEvent(kind: .connected, text: "\(name) (PID=\(hex4(pid)))"))
+        let usagePage = intProp(device, kIOHIDPrimaryUsagePageKey) ?? 0
+        let usage = intProp(device, kIOHIDPrimaryUsageKey) ?? 0
+        let maxFeature = intProp(device, kIOHIDMaxFeatureReportSizeKey) ?? 0
+        let model = SiriRemoteModel.name(forProductID: pid)
+        let displayName = name.isEmpty ? model : "\(name) (\(model))"
+        onEvent(HIDEvent(kind: .connected, text: String(
+            format: "%@ VID=%@ PID=%@ page 0x%04X usage 0x%02X feature %d",
+            displayName, hex4(vid), hex4(pid), usagePage, usage, maxFeature
+        )))
 
-        let entry = PerDevice(device: device, bufferSize: 512)
+        let maxInput = intProp(device, kIOHIDMaxInputReportSizeKey) ?? 0
+        let entry = PerDevice(
+            device: device,
+            productID: pid,
+            usagePage: usagePage,
+            usage: usage,
+            maxFeatureReportSize: maxFeature,
+            bufferSize: max(512, maxInput)
+        )
         perDevice[DeviceKey(device)] = entry
 
         // Parsed HID values (Consumer-page buttons, generic-desktop axes).
@@ -191,15 +336,11 @@ final class HIDManager {
 
     // MARK: - Helpers
 
-    private func isLikelySiriRemote(name: String, pid: Int) -> Bool {
-        // Known Siri Remote PIDs:
-        //   0x0265 — 1st gen (Apple TV 4G, 2015) — touchpad + glass face
-        //   0x0266 — variant
-        //   0x0267 — 2nd gen (2021)
-        //   0x026D — A1962 / 1st-gen 2016 refresh observed on this project
-        if [0x0265, 0x0266, 0x0267, 0x026D].contains(pid) { return true }
-        let lower = name.lowercased()
-        return lower.contains("siri remote") || lower.contains("apple tv remote")
+    private func isLikelySiriRemote(pid: Int) -> Bool {
+        // 0x0265 and 0x0267 used to be listed here, but those are the Magic
+        // Trackpad 2 and Magic Keyboard. The 2nd/3rd-gen remotes (0x0314,
+        // 0x0315) use a different protocol that iRemote does not decode.
+        SiriRemoteModel.productIDs.contains(pid)
     }
 
     private func stringProp(_ device: IOHIDDevice, _ key: String) -> String? {
