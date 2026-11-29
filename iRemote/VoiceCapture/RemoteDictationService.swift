@@ -397,7 +397,10 @@ final class RemoteDictationService {
             "rm -f \(Self.shQuote(launchDaemonPlistPath))",
             // A capture left running by helper version 1 can't be stopped by
             // version 2, which only trusts folders it owns, so end it here.
-            "/usr/bin/pkill -INT -f '/PacketLogger.app/Contents/Resources/packetlogger convert -b -o /tmp/iremote-' >/dev/null 2>&1 || true",
+            // Match the process name first (pgrep -x), never the full command
+            // line: this install script's own osascript process carries this
+            // text in its arguments, and `pkill -f` killed it mid-install.
+            "for pid in $(/usr/bin/pgrep -x packetlogger || true); do case \"$(/bin/ps -o args= -p \"$pid\" 2>/dev/null)\" in *' -o /tmp/iremote-'*) kill -INT \"$pid\" 2>/dev/null || true ;; esac; done",
             "rm -f \(Self.shQuote(legacyCaptureHelperPath))",
             "mkdir -p /Library/PrivilegedHelperTools /etc/sudoers.d",
             "rm -rf \(Self.shQuote(rootPacketLoggerDir))",
@@ -1463,7 +1466,10 @@ final class RemoteDictationService {
             let err = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
 
             guard task.terminationStatus == 0 else {
-                let detail = [out, err].filter { !$0.isEmpty }.joined(separator: "\n")
+                var detail = [out, err].filter { !$0.isEmpty }.joined(separator: "\n")
+                if detail.isEmpty && task.terminationReason == .uncaughtSignal {
+                    detail = "Admin step was interrupted by signal \(task.terminationStatus)"
+                }
                 throw RemoteDictationServiceError.failed(detail.isEmpty ? "Remote capture failed" : detail)
             }
             return out

@@ -73,7 +73,8 @@ The first time you launch iRemote, walk through these steps:
 5. **Grant Accessibility permission.** iRemote uses macOS's Accessibility APIs to read on-screen UI and post clicks. On first launch, macOS will surface a permission prompt — grant it in System Settings → Privacy & Security → Accessibility.
 6. **Approve the capture helper.** The first time iRemote starts capturing, macOS asks for your admin password once. iRemote uses it to install a small script at `/Library/PrivilegedHelperTools/iremote-capture-helper`, a root-owned copy of PacketLogger next to it, and a sudoers entry that lets your account run that one script without a password, because PacketLogger has to run as root. The script only starts and stops PacketLogger and checks for the Bluetooth profile, and only works on iRemote's own `/tmp/iremote-*` folders. [PRIVACY.md](PRIVACY.md) lists everything it installs and how to remove it.
 7. **Download a Whisper model.** On first launch, iRemote's "Manage Whisper Models…" window opens. Pick a model — **Small** is the default and the best speed/accuracy balance for most users — and click the cloud-download icon. The model is cached at `~/.cache/whisper/`.
-8. **Calibrate the touchpad** (optional but recommended). iRemote menu → "Calibrate Touchpad…" → follow the on-screen instructions. Takes 10 seconds.
+8. **Turn off macOS Dictation if you only want iRemote.** With macOS Dictation on, the remote's mic key can also start it, and macOS Dictation listens through the Mac's own microphone, not the remote's. Turn it off in System Settings → Keyboard → Dictation.
+9. **Calibrate the touchpad** (optional but recommended). iRemote menu → "Calibrate Touchpad…" → follow the on-screen instructions. Takes 10 seconds.
 
 ---
 
