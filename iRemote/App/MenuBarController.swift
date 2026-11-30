@@ -21,6 +21,8 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         case problem
     }
 
+    static let authorXURL = URL(string: "https://x.com/Jono_XD")!
+
     static let logFilePath: URL = FileManager.default.temporaryDirectory
         .appendingPathComponent("iRemote-probe.log")
 
@@ -457,6 +459,18 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         }
 
         menu.addItem(.separator())
+
+        // Author's X account
+        let authorItem = NSMenuItem(
+            title: "Follow @Jono_XD on X",
+            action: #selector(ClosureTarget.invoke),
+            keyEquivalent: ""
+        )
+        authorItem.image = menuSymbolImage("person.crop.circle")
+        let authorTarget = ClosureTarget { NSWorkspace.shared.open(Self.authorXURL) }
+        authorItem.target = authorTarget
+        authorItem.representedObject = authorTarget
+        menu.addItem(authorItem)
 
         // Quit
         let quitItem = NSMenuItem(

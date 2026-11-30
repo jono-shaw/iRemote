@@ -6,6 +6,8 @@ iRemote is a menu-bar app for macOS that turns Apple Siri Remote into a useful i
 
 > **Status:** v1.0.0 — first public release. Tested on macOS 26 (Tahoe) on Apple Silicon with the 1st-generation Apple TV Siri Remote.
 
+Made by Jono Shaw. Follow [@Jono_XD on X](https://x.com/Jono_XD) for updates.
+
 ---
 
 ## Features
