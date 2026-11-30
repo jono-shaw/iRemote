@@ -25,6 +25,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - The README describes the admin-password prompt and what the helper installs; PRIVACY.md lists the new paths and the uninstall commands.
 - Apple's Bluetooth Logging Profile removes itself 3 days after it is installed (its consent text and `DurationUntilRemoval` say so). The README now says this and how to reinstall it, and PRIVACY.md quotes what Apple says the profile does and doesn't log, replacing an earlier line that said keyboard traffic is captured.
 
+### Changed
+
+- **MENU works without the Bluetooth Logging Profile.** iRemote now also reads MENU from macOS's HID stack, where the 1st-gen remote reports it as Generic Desktop `0x86` in its consumer report. The menu still opens after Apple's profile expires, so you can reinstall the profile from it. With the profile installed, the HID and Bluetooth copies of a press toggle the menu once. HID button reports are now also handled while the menu is open.
+
 ### Fixed
 
 - **Voice never starting on the Siri Remote A1513** ([#1](https://github.com/jono-shaw/iRemote/issues/1)). The A1513 (2015, PID `0x0266`) only arms its microphone when Siri is held; it streams once the host writes feature report `0x98 = 1`, which an Apple TV sends and macOS does not. iRemote now sends it on every Siri press. The A1962 (PID `0x026D`) streams without it and is unaffected.

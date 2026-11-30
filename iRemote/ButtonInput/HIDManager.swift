@@ -140,7 +140,10 @@ final class HIDManager {
             Unmanaged<HIDManager>.fromOpaque(ctx).takeUnretainedValue().handleRemoved(device)
         }, ctx)
 
-        IOHIDManagerScheduleWithRunLoop(manager, CFRunLoopGetMain(), CFRunLoopMode.defaultMode.rawValue)
+        // Common modes, so button reports still arrive while the iRemote
+        // menu is open and the run loop is in event-tracking mode. MENU has
+        // to be able to close the menu it opened.
+        IOHIDManagerScheduleWithRunLoop(manager, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue)
 
         let result = IOHIDManagerOpen(manager, IOOptionBits(kIOHIDOptionsTypeNone))
         // "Not permitted" means at least one remote interface needs Input
