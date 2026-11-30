@@ -4,7 +4,7 @@
 
 iRemote is a menu-bar app for macOS that turns Apple Siri Remote into a useful input device for your Mac. The touchpad becomes a focus-and-click navigator for the system UI, the MENU button toggles the iRemote menu, and the Siri/microphone button captures audio that's transcribed locally with [whisper.cpp](https://github.com/ggerganov/whisper.cpp) and pasted into the focused app.
 
-> **Status:** v1.0.0 — first public release. Tested on macOS 26 (Tahoe) on Apple Silicon with the 1st-generation Apple TV Siri Remote.
+> **Status:** v1.0.1. Tested on macOS 26 (Tahoe) on Apple Silicon with the 1st-generation Apple TV Siri Remote (A1962).
 
 Made by Jono Shaw. Follow [@Jono_XD on X](https://x.com/Jono_XD) for updates.
 

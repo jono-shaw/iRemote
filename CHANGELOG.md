@@ -6,7 +6,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
-## [Unreleased]
+## [1.0.1] — 2026-11-30
 
 ### Security
 
@@ -54,4 +54,5 @@ First public release.
 - **Touchpad calibration** — built-in flow that learns the orientation of your remote so the axes match your screen.
 - **System-cursor sync** — the macOS cursor follows the focus indicator, so click events land where the focus appears regardless of any external mouse / trackpad activity.
 
+[1.0.1]: https://github.com/jono-shaw/iRemote/releases/tag/v1.0.1
 [1.0.0]: https://github.com/jono-shaw/iRemote/releases/tag/v1.0.0

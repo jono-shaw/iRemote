@@ -51,8 +51,8 @@ targets:
         # the .app file on disk happens to be called.
         CFBundleName: iRemote
         CFBundleDisplayName: iRemote
-        CFBundleShortVersionString: "1.0.0"
-        CFBundleVersion: "1"
+        CFBundleShortVersionString: "1.0.1"
+        CFBundleVersion: "2"
     entitlements:
       path: iRemote/Resources/iRemote.entitlements
       properties:
