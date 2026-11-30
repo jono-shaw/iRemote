@@ -6,8 +6,8 @@ This document spells out exactly what iRemote reads, where it stores it, and wha
 
 ## What iRemote reads from your Mac
 
-- **Bluetooth packet traffic.** When the listener is running, iRemote spawns Apple's `packetlogger` CLI to capture HCI-level Bluetooth packets. The captured packets are written to `/tmp/iremote-window-live/remote.pklg`. iRemote parses this file for events from the paired Siri Remote (touchpad samples, button presses, voice frames) and ignores everything else — but the raw `.pklg` does briefly contain traffic from every Bluetooth peripheral connected to your Mac. The file is overwritten and cleaned up on every listener restart and on app quit.
-- **Audio captured by the Siri Remote's built-in microphone.** When you hold the Siri/mic button on the remote, the remote streams audio over BLE. iRemote extracts the Opus-encoded voice frames from the packet capture, decodes them locally, and feeds the resulting WAV to whisper.cpp for transcription. The decoded audio is written to `/tmp/iremote-utt-<UUID>/` for the duration of one utterance and removed after transcription completes. iRemote does **not** capture audio from your Mac's built-in microphone or any other audio device.
+- **Bluetooth packet traffic.** When the listener is running, iRemote spawns Apple's `packetlogger` CLI to capture HCI-level Bluetooth packets. The captured packets are written to `/tmp/iremote-window-live/remote.pklg`. iRemote parses this file for events from the paired Siri Remote (touchpad samples, button presses, voice frames) and ignores everything else — but the raw `.pklg` does briefly contain traffic from every Bluetooth peripheral connected to your Mac. Apple's logging profile says it never logs the payload content from keyboards, mice or trackpads, and that logs can include other sensitive data such as the names of paired devices and audio exchanged with Bluetooth hearing aids. The file is readable only by your account, and the folder it's in belongs to root while PacketLogger is writing, so other programs can't swap it for something else. The file is overwritten and cleaned up on every listener restart and on app quit.
+- **Audio captured by the Siri Remote's built-in microphone.** When you hold the Siri/mic button on the remote, the remote streams audio over BLE. iRemote extracts the voice frames from the packet capture (Opus from the A1962, Speex from the A1513), decodes them locally, and feeds the resulting WAV to whisper.cpp for transcription. The decoded audio is written to `/tmp/iremote-utt-<UUID>/` for the duration of one utterance and removed after transcription completes. iRemote does **not** capture audio from your Mac's built-in microphone or any other audio device.
 - **The macOS Accessibility tree.** To know which UI element your touchpad focus is over, iRemote queries the Accessibility hierarchy of the frontmost app via macOS's `AXUIElement` API. This is the same API any screen reader or automation tool uses. Nothing is stored or transmitted — the queries are live and discarded immediately.
 - **The frontmost text field, when dictating.** After transcription, iRemote pastes the transcript into the frontmost focused text field via simulated keyboard events. iRemote does **not** read the existing contents of that field.
 
@@ -19,8 +19,10 @@ This document spells out exactly what iRemote reads, where it stores it, and wha
 | `~/Library/Preferences/io.github.jono-shaw.iRemote.plist` | Standard NSUserDefaults: active Whisper model filename, touchpad calibration matrix. | Until you delete the app's preferences. |
 | `/tmp/iremote-*` | Per-utterance work directories: raw `.pklg`, decoded WAV, transcript file. | One per utterance; cleaned up automatically. |
 | `/tmp/iRemote-probe.log` | Rolling log of events shown in the menu's diagnostics view. | Until you quit the app. |
-| `/usr/local/bin/iremote-capture-helper` | Privileged helper script that runs `packetlogger` under root. Installed once via a one-time sudo prompt; lives only on your Mac. | Until you uninstall it. |
-| `/etc/sudoers.d/iremote-packetlogger` | Sudoers entry that grants your user NOPASSWD on the helper above. | Until you uninstall it. |
+| `/Library/PrivilegedHelperTools/iremote-capture-helper` | Helper script that runs PacketLogger as root. Installed once with your admin password; lives only on your Mac. It starts and stops PacketLogger, checks whether the Bluetooth logging profile is installed, and only accepts iRemote's own `/tmp/iremote-*` folders. Earlier versions put it at `/usr/local/bin/iremote-capture-helper`; installing this version removes that file. | Until you uninstall it. |
+| `/Library/PrivilegedHelperTools/iremote-packetlogger/` | A root-owned copy of `PacketLogger.app`, made when the helper is installed. The install checks that the copy still carries Apple's signature. The helper only runs this copy, never one your account can modify. | Until you uninstall it. |
+| Apple's Bluetooth Logging Profile | Installed by you from Apple's site, not by iRemote. macOS removes it 3 days after it's installed. | 3 days, or until you remove it. |
+| `/etc/sudoers.d/iremote-packetlogger` | Sudoers entry that lets your account run the helper above, and nothing else, without a password. | Until you uninstall it. |
 
 ## What gets transmitted
 
@@ -41,8 +43,10 @@ To fully uninstall:
 
 ```sh
 # Quit the app first, then:
-sudo rm /usr/local/bin/iremote-capture-helper
 sudo rm /etc/sudoers.d/iremote-packetlogger
+sudo rm -f /Library/PrivilegedHelperTools/iremote-capture-helper
+sudo rm -rf /Library/PrivilegedHelperTools/iremote-packetlogger
+sudo rm -f /usr/local/bin/iremote-capture-helper   # left by versions before 1.0.1
 rm -rf ~/Library/Preferences/io.github.jono-shaw.iRemote.plist
 rm -rf ~/.cache/whisper                  # only if you don't want other apps' models
 rm -rf /tmp/iremote-*                    # next reboot clears /tmp anyway

@@ -185,7 +185,18 @@ final class RemoteDictationService {
 
     private let launchDaemonLabel = "com.iremote.packetlogger"
     private let launchDaemonPlistPath = "/Library/LaunchDaemons/com.iremote.packetlogger.plist"
-    private let captureHelperPath = "/usr/local/bin/iremote-capture-helper"
+    /// The root helper and the copy of PacketLogger it runs both live in
+    /// /Library/PrivilegedHelperTools, which only root can write to. The
+    /// helper must never run a PacketLogger the user's account can modify
+    /// (for example one in ~/Downloads), or any program running as the
+    /// user could swap that binary and have it run as root.
+    private let captureHelperPath = "/Library/PrivilegedHelperTools/iremote-capture-helper"
+    private let rootPacketLoggerDir = "/Library/PrivilegedHelperTools/iremote-packetlogger"
+    private var rootPacketLoggerPath: String {
+        "\(rootPacketLoggerDir)/PacketLogger.app/Contents/Resources/packetlogger"
+    }
+    /// Where helper version 1 was installed; removed when version 2 is installed.
+    private let legacyCaptureHelperPath = "/usr/local/bin/iremote-capture-helper"
     private let sudoersPath = "/etc/sudoers.d/iremote-packetlogger"
     private let extractorPath = "/tmp/extract-remote-opus-v2"
     private let decoderPath = "/tmp/decode-remote-opus-v3"
@@ -361,25 +372,55 @@ final class RemoteDictationService {
             return
         }
 
+        // The helper runs PacketLogger as root, so it gets its own copy in a
+        // root-owned folder. The copy must still carry Apple's signature;
+        // if anything changed it on the way, the install stops here.
+        let userBundle = URL(fileURLWithPath: packetLoggerPath)
+            .deletingLastPathComponent()  // Resources
+            .deletingLastPathComponent()  // Contents
+            .deletingLastPathComponent()  // PacketLogger.app
+            .path
+        guard userBundle.hasSuffix(".app") else {
+            throw RemoteDictationServiceError.failed("PacketLogger must be inside PacketLogger.app, found \(packetLoggerPath)")
+        }
+        let rootBundle = "\(rootPacketLoggerDir)/PacketLogger.app"
+
         let user = NSUserName()
-        let helperScript = Self.captureHelperScript(packetLoggerPath: packetLoggerPath)
+        let helperScript = Self.captureHelperScript(packetLoggerPath: rootPacketLoggerPath)
         let sudoers = "\(user) ALL=(root) NOPASSWD: \(captureHelperPath)\n"
+        // sudo skips files in sudoers.d whose names contain a dot, so the
+        // entry is checked under a .tmp name and only then moved into place.
+        let sudoersTemp = "\(sudoersPath).tmp"
         let command = [
             "set -e",
             "/bin/launchctl bootout system/\(launchDaemonLabel) >/dev/null 2>&1 || true",
             "rm -f \(Self.shQuote(launchDaemonPlistPath))",
-            "mkdir -p /usr/local/bin /etc/sudoers.d",
+            // A capture left running by helper version 1 can't be stopped by
+            // version 2, which only trusts folders it owns, so end it here.
+            // Match the process name first (pgrep -x), never the full command
+            // line: this install script's own osascript process carries this
+            // text in its arguments, and `pkill -f` killed it mid-install.
+            "for pid in $(/usr/bin/pgrep -x packetlogger || true); do case \"$(/bin/ps -o args= -p \"$pid\" 2>/dev/null)\" in *' -o /tmp/iremote-'*) kill -INT \"$pid\" 2>/dev/null || true ;; esac; done",
+            "rm -f \(Self.shQuote(legacyCaptureHelperPath))",
+            "mkdir -p /Library/PrivilegedHelperTools /etc/sudoers.d",
+            "rm -rf \(Self.shQuote(rootPacketLoggerDir))",
+            "mkdir -m 755 \(Self.shQuote(rootPacketLoggerDir))",
+            "/usr/bin/ditto \(Self.shQuote(userBundle)) \(Self.shQuote(rootBundle))",
+            "chown -R root:wheel \(Self.shQuote(rootPacketLoggerDir))",
+            "chmod -R go-w \(Self.shQuote(rootPacketLoggerDir))",
+            "/usr/bin/codesign --verify --deep --strict -R='anchor apple' \(Self.shQuote(rootBundle))",
             "cat > \(Self.shQuote(captureHelperPath)) <<'IREMOTE_HELPER'",
             helperScript,
             "IREMOTE_HELPER",
             "chown root:wheel \(Self.shQuote(captureHelperPath))",
             "chmod 755 \(Self.shQuote(captureHelperPath))",
-            "cat > \(Self.shQuote(sudoersPath)) <<'IREMOTE_SUDOERS'",
+            "cat > \(Self.shQuote(sudoersTemp)) <<'IREMOTE_SUDOERS'",
             sudoers,
             "IREMOTE_SUDOERS",
-            "chown root:wheel \(Self.shQuote(sudoersPath))",
-            "chmod 440 \(Self.shQuote(sudoersPath))",
-            "/usr/sbin/visudo -cf \(Self.shQuote(sudoersPath))",
+            "chown root:wheel \(Self.shQuote(sudoersTemp))",
+            "chmod 440 \(Self.shQuote(sudoersTemp))",
+            "/usr/sbin/visudo -cf \(Self.shQuote(sudoersTemp))",
+            "mv -f \(Self.shQuote(sudoersTemp)) \(Self.shQuote(sudoersPath))",
         ].joined(separator: "\n")
 
         _ = try await Self.runWithAdministratorPrivileges(command)
@@ -733,7 +774,7 @@ final class RemoteDictationService {
             do {
                 let version = try Self.runExecutable("/usr/bin/sudo", arguments: ["-n", helperPath, "version"])
                     .trimmingCharacters(in: .whitespacesAndNewlines)
-                guard version == "iremote-capture-helper 1" else { return false }
+                guard version == "iremote-capture-helper 2" else { return false }
                 _ = try Self.runExecutable("/usr/bin/sudo", arguments: ["-n", helperPath, "check"])
                 return true
             } catch {
@@ -779,37 +820,127 @@ final class RemoteDictationService {
         let packetLogger = Self.shQuote(packetLoggerPath)
         return """
         #!/bin/sh
+        # iRemote capture helper, version 2.
+        #
+        # iRemote installs this with your admin password, and a sudoers entry
+        # lets your account run it without one. It starts and stops the copy
+        # of Apple's PacketLogger in /Library/PrivilegedHelperTools, reports
+        # whether the Bluetooth logging profile is installed, and hands the
+        # capture files back to you. Every path it accepts has to be a
+        # /tmp/iremote-* work folder, and it only writes inside a folder that
+        # root owns while it writes there.
         set -eu
+        umask 077
+        LC_ALL=C
+        export LC_ALL
         packetlogger=\(packetLogger)
         command="${1:-}"
         workdir="${2:-}"
         legacy_label="com.iremote.packetlogger"
         legacy_plist="/Library/LaunchDaemons/com.iremote.packetlogger.plist"
 
+        fail() {
+          echo "$*" >&2
+          exit 65
+        }
+
+        # The account that ran sudo. Capture files are handed back to it.
+        invoking_user() {
+          u="${SUDO_USER:-}"
+          if [ -z "$u" ] || [ "$u" = root ]; then
+            u="$(stat -f %Su /dev/console 2>/dev/null || true)"
+          fi
+          if [ -z "$u" ] || [ "$u" = root ]; then
+            fail "cannot tell which account the capture belongs to"
+          fi
+          echo "$u"
+        }
+
+        # Work folders are always /tmp/iremote-<kind>-<id>, one level under
+        # /tmp, with only letters, digits and hyphens in the name. So a path
+        # like /tmp/iremote-window-x/../../etc is rejected.
         valid_workdir() {
-          case "$workdir" in
-            /tmp/iremote-window-*|/tmp/iremote-trigger-*|/tmp/iremote-app-*|/tmp/iremote-dictate-*|/tmp/iremote-utt-*) return 0 ;;
-            *) echo "invalid workdir: $workdir" >&2; return 1 ;;
+          name="${workdir#/tmp/}"
+          if [ "$name" = "$workdir" ]; then fail "invalid workdir: $workdir"; fi
+          case "$name" in
+            iremote-window-*|iremote-trigger-*|iremote-app-*|iremote-dictate-*|iremote-utt-*) ;;
+            *) fail "invalid workdir: $workdir" ;;
+          esac
+          case "$name" in
+            *[!A-Za-z0-9-]*|*-) fail "invalid workdir: $workdir" ;;
           esac
         }
 
-        console_user() {
-          stat -f %Su /dev/console 2>/dev/null || echo jono
+        owner_uid() {
+          stat -f %u "$1"
         }
 
-        running_pid() {
-          pidfile="$1/pid"
-          pid="$(cat "$pidfile" 2>/dev/null || true)"
-          if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
-            echo "$pid"
-            return 0
+        # While PacketLogger runs, the work folder belongs to root, so nothing
+        # in it can be swapped for a symlink or a hard link to another file.
+        # The folder may already exist (iRemote creates some of them); then
+        # it has to be a real folder owned by you or by root.
+        take_workdir() {
+          user="$(invoking_user)"
+          if [ -L "$workdir" ]; then fail "workdir is a symlink: $workdir"; fi
+          if [ -e "$workdir" ]; then
+            if [ ! -d "$workdir" ]; then fail "workdir is not a folder: $workdir"; fi
+            uid="$(owner_uid "$workdir")"
+            if [ "$uid" != 0 ] && [ "$uid" != "$(id -u "$user")" ]; then
+              fail "workdir belongs to another account: $workdir"
+            fi
+          else
+            mkdir -m 700 "$workdir"
           fi
-          return 1
+          chown -h root:wheel "$workdir"
+          chmod -h 700 "$workdir"
+          if [ -L "$workdir" ] || [ ! -d "$workdir" ] || [ "$(owner_uid "$workdir")" != 0 ]; then
+            fail "could not take over workdir: $workdir"
+          fi
+          rm -f "$workdir/remote.pklg" "$workdir/remote-opus.bin" "$workdir/remote-hid.bin" "$workdir/remote.wav" "$workdir/packetlogger.log" "$workdir/pid"
         }
 
-        stop_pid() {
-          dir="$1"
-          pid="$(cat "$dir/pid" 2>/dev/null || true)"
+        # Give a file that root created to you, readable only by you. Skips
+        # symlinks, files with more than one hard link, and files root
+        # didn't create.
+        give_file() {
+          f="$1"
+          if [ -f "$f" ] && [ ! -L "$f" ] && [ "$(owner_uid "$f")" = 0 ] && [ "$(stat -f %l "$f")" = 1 ]; then
+            chown -h "$user" "$f"
+            chmod -h 600 "$f"
+          fi
+        }
+
+        # Hand the folder and the capture back to you. Not recursive: only
+        # the two files this helper wrote.
+        release_workdir() {
+          if [ -d "$workdir" ] && [ ! -L "$workdir" ] && [ "$(owner_uid "$workdir")" = 0 ]; then
+            give_file "$workdir/remote.pklg"
+            give_file "$workdir/packetlogger.log"
+            rm -f "$workdir/pid"
+            chown -h "$user" "$workdir"
+            chmod -h 700 "$workdir"
+          fi
+        }
+
+        # The PacketLogger this helper started for $workdir, if it is still
+        # running. The pid file is only trusted inside a folder root owns,
+        # and the process has to be PacketLogger.
+        capture_pid() {
+          pidfile="$workdir/pid"
+          if [ ! -d "$workdir" ] || [ -L "$workdir" ] || [ "$(owner_uid "$workdir")" != 0 ]; then return 1; fi
+          if [ ! -f "$pidfile" ] || [ -L "$pidfile" ] || [ "$(owner_uid "$pidfile")" != 0 ]; then return 1; fi
+          pid="$(cat "$pidfile")"
+          case "$pid" in
+            ''|*[!0-9]*) return 1 ;;
+          esac
+          case "$(ps -p "$pid" -o comm= 2>/dev/null || true)" in
+            "$packetlogger"|*/packetlogger|packetlogger) echo "$pid" ;;
+            *) return 1 ;;
+          esac
+        }
+
+        stop_capture() {
+          pid="$(capture_pid || true)"
           if [ -n "$pid" ]; then
             kill -INT "$pid" 2>/dev/null || true
             i=0
@@ -825,35 +956,42 @@ final class RemoteDictationService {
           fi
         }
 
+        # $1: seconds to wait before checking that PacketLogger came up.
         start_packetlogger() {
-          dir="$1"
-          outfile="$2"
-          user="$(console_user)"
-          mkdir -p "$dir"
-          : > "$dir/packetlogger.log"
-          chown -R "$user":staff "$dir" 2>/dev/null || true
-          chmod 755 "$dir" 2>/dev/null || true
+          : > "$workdir/packetlogger.log"
           trap '' HUP
           # `-o FILE` writes the binary HCI capture format the parser
           # expects. We previously tried `-s > FILE` for unbuffered output
           # via stdbuf, but `-s` is text-only and `stdbuf` is blocked by
-          # PacketLogger's library-validation flag — so the output was
+          # PacketLogger's library-validation flag, so the output was
           # garbage and broke voice/MENU/touchpad. Stick with `-o`.
-          nohup "$packetlogger" convert -b -o "$outfile" > "$dir/packetlogger.log" 2>&1 < /dev/null &
+          # PacketLogger gets a normal umask so that, if it creates the file
+          # late, iRemote can still read it; the folder is root-only until
+          # the file has been handed over below.
+          ( umask 022; exec nohup "$packetlogger" convert -b -o "$workdir/remote.pklg" > "$workdir/packetlogger.log" 2>&1 < /dev/null ) &
           pid=$!
-          echo "$pid" > "$dir/pid"
-          sleep 0.45
+          echo "$pid" > "$workdir/pid"
+          sleep "$1"
           if ! kill -0 "$pid" 2>/dev/null; then
-            cat "$dir/packetlogger.log" 2>/dev/null || true
+            cat "$workdir/packetlogger.log" 2>/dev/null || true
+            release_workdir
             exit 70
           fi
-          chown -R "$user":staff "$dir" 2>/dev/null || true
+          # iRemote reads the capture while it grows. You get the file; the
+          # folder stays root's (searchable, not writable) until stop.
+          i=0
+          while [ ! -e "$workdir/remote.pklg" ] && [ "$i" -lt 20 ]; do
+            sleep 0.1
+            i=$((i + 1))
+          done
+          give_file "$workdir/remote.pklg"
+          chmod -h 711 "$workdir"
           echo "$pid"
         }
 
         case "$command" in
           version)
-            echo "iremote-capture-helper 1"
+            echo "iremote-capture-helper 2"
             ;;
           check)
             test -x "$packetlogger"
@@ -885,54 +1023,44 @@ final class RemoteDictationService {
             exit 0
             ;;
           stream)
-            mkdir -p /tmp/iremote-stream
-            exec "$packetlogger" convert -b -s -f tr 2> /tmp/iremote-stream/packetlogger.log
+            exec "$packetlogger" convert -b -s -f tr 2>/dev/null
             ;;
           capture)
             valid_workdir
             duration="${3:-1.5}"
-            user="$(console_user)"
-            mkdir -p "$workdir"
-            rm -f "$workdir/remote.pklg" "$workdir/remote-opus.bin" "$workdir/remote-hid.bin" "$workdir/remote.wav" "$workdir/packetlogger.log" "$workdir/pid"
-            : > "$workdir/packetlogger.log"
-            chown -R "$user":staff "$workdir" 2>/dev/null || true
-            chmod 755 "$workdir" 2>/dev/null || true
-            nohup "$packetlogger" convert -b -o "$workdir/remote.pklg" > "$workdir/packetlogger.log" 2>&1 < /dev/null &
-            pid=$!
-            echo "$pid" > "$workdir/pid"
-            sleep 0.35
-            if ! kill -0 "$pid" 2>/dev/null; then
-              cat "$workdir/packetlogger.log" 2>/dev/null || true
-              exit 70
-            fi
+            case "$duration" in
+              ''|*[!0-9.]*) fail "invalid duration: $duration" ;;
+            esac
+            take_workdir
+            start_packetlogger 0.35 > /dev/null
             sleep "$duration"
-            kill -INT "$pid" 2>/dev/null || true
-            i=0
-            while [ "$i" -lt 100 ]; do
-              if ! kill -0 "$pid" 2>/dev/null; then break; fi
-              sleep 0.1
-              i=$((i + 1))
-            done
-            if kill -0 "$pid" 2>/dev/null; then
-              kill -TERM "$pid" 2>/dev/null || true
-              sleep 0.2
-            fi
-            wait "$pid" 2>/dev/null || true
-            chown -R "$user":staff "$workdir" 2>/dev/null || true
+            stop_capture
+            release_workdir
             ;;
           start)
             valid_workdir
-            rm -f "$workdir/remote.pklg" "$workdir/remote-opus.bin" "$workdir/remote-hid.bin" "$workdir/remote.wav" "$workdir/packetlogger.log" "$workdir/pid"
-            start_packetlogger "$workdir" "$workdir/remote.pklg"
+            take_workdir
+            start_packetlogger 0.45
             ;;
           stop)
             valid_workdir
-            stop_pid "$workdir"
-            user="$(console_user)"
-            chown -R "$user":staff "$workdir" 2>/dev/null || true
-            if [ ! -s "$workdir/remote.pklg" ]; then
+            user="$(invoking_user)"
+            if [ -L "$workdir" ]; then fail "workdir is a symlink: $workdir"; fi
+            stop_capture
+            empty=1
+            log=""
+            if [ -d "$workdir" ] && [ "$(owner_uid "$workdir")" = 0 ]; then
+              if [ -s "$workdir/remote.pklg" ]; then empty=0; fi
+              if [ "$empty" = 1 ] && [ -f "$workdir/packetlogger.log" ] && [ ! -L "$workdir/packetlogger.log" ]; then
+                log="$(cat "$workdir/packetlogger.log" 2>/dev/null || true)"
+              fi
+              release_workdir
+            elif [ -s "$workdir/remote.pklg" ]; then
+              empty=0
+            fi
+            if [ "$empty" = 1 ]; then
               echo "remote.pklg is empty" >&2
-              cat "$workdir/packetlogger.log" 2>/dev/null || true
+              if [ -n "$log" ]; then echo "$log"; fi
               exit 71
             fi
             ;;
@@ -1338,7 +1466,10 @@ final class RemoteDictationService {
             let err = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
 
             guard task.terminationStatus == 0 else {
-                let detail = [out, err].filter { !$0.isEmpty }.joined(separator: "\n")
+                var detail = [out, err].filter { !$0.isEmpty }.joined(separator: "\n")
+                if detail.isEmpty && task.terminationReason == .uncaughtSignal {
+                    detail = "Admin step was interrupted by signal \(task.terminationStatus)"
+                }
                 throw RemoteDictationServiceError.failed(detail.isEmpty ? "Remote capture failed" : detail)
             }
             return out

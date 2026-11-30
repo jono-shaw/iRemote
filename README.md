@@ -25,9 +25,9 @@ iRemote is a menu-bar app for macOS that turns Apple Siri Remote into a useful i
 ### Hardware
 
 - An Apple Silicon Mac running **macOS 14 (Sonoma)** or later.
-- An **Apple TV Siri Remote (1st generation)** — the black one with a glass touch surface on the top half. Both models work:
+- An **Apple TV Siri Remote (1st generation)** — the black one with a glass touch surface on the top half. There are two models:
   - **A1962** (shipped with the Apple TV 4K, 2017; white ring around the MENU button). Sends Opus audio.
-  - **A1513** (shipped with the Apple TV HD, 2015). Sends Speex audio, and only starts streaming when the host asks for it; iRemote sends that request each time you press Siri. Needs `brew install speex`.
+  - **A1513** (shipped with the Apple TV HD, 2015). Sends Speex audio, and only starts streaming when the host asks for it; iRemote sends that request each time you press Siri. Needs `brew install speex`. Support for this model is new and hasn't been confirmed on a real A1513 yet; if you have one, please report back in [#1](https://github.com/jono-shaw/iRemote/issues/1).
   - iRemote's log names the model when the remote connects (`Siri Remote A1513` or `Siri Remote A1962`).
   - 2nd generation and later remotes are not currently supported; they use a different BLE protocol that this project does not decode. Future updates will support them.
 - The remote must be paired to your Mac in System Settings → Bluetooth like any other Bluetooth peripheral.
@@ -37,10 +37,11 @@ iRemote is a menu-bar app for macOS that turns Apple Siri Remote into a useful i
 | Dependency | Why | How to get it |
 |---|---|---|
 | **macOS 14+** | Modern AppKit + AX APIs used by the focus driver. | Built-in. |
-| **PacketLogger** | Apple's Bluetooth packet-capture CLI; how iRemote sees the remote's BLE traffic. | Bundled with Apple's [Additional Tools for Xcode](https://developer.apple.com/download/all/?q=additional%20tools). Install the `.dmg`, then drag `PacketLogger.app` to `/Applications/` (or `~/Downloads/`, `~/Applications/` — iRemote searches all four). |
+| **PacketLogger** | Apple's Bluetooth packet-capture CLI; how iRemote sees the remote's BLE traffic. | Bundled with Apple's [Additional Tools for Xcode](https://developer.apple.com/download/all/?q=additional%20tools). Install the `.dmg`, then drag `PacketLogger.app` to `/Applications/` (or `~/Downloads/`, `~/Applications/` — iRemote searches all four). When iRemote installs its capture helper, it copies PacketLogger into `/Library/PrivilegedHelperTools/` and checks Apple's signature on the copy, so the helper never runs a copy your account can modify. |
 | **whisper.cpp `whisper-cli`** | Local transcription. | `brew install whisper-cpp` (Apple Silicon: `/opt/homebrew/bin/whisper-cli`). |
+| **libopus** | Decodes the A1962's Opus audio. iRemote compiles a small decoder against it the first time you dictate; without it, dictation produces no text. `whisper-cpp` doesn't pull it in. | `brew install opus` |
 | **libspeex** (A1513 remote only) | Decodes the A1513's Speex audio. The A1962 sends Opus and does not need it. | `brew install speex` |
-| **Bluetooth Logging Profile** | Apple's diagnostic profile that grants PacketLogger access to private BLE traffic. **Without it iRemote cannot see remote events.** | iRemote opens [Apple's direct download link](https://developer.apple.com/services-account/download?path=/OS_X/OS_X_Logs/Bluetooth_macOS.mobileconfig) for you when the profile is missing — just click "Install Bluetooth Profile…" in the iRemote menu. Sign in with your Apple ID, the download starts automatically, then approve the install in System Settings → Privacy & Security → Profiles. |
+| **Bluetooth Logging Profile** | Apple's diagnostic profile that grants PacketLogger access to private BLE traffic. **Without it iRemote cannot see remote events.** Apple's profile removes itself 3 days after you install it, so you'll need to install it again every few days. | iRemote opens [Apple's direct download link](https://developer.apple.com/services-account/download?path=/OS_X/OS_X_Logs/Bluetooth_macOS.mobileconfig) for you when the profile is missing — just click "Install Bluetooth Profile…" in the iRemote menu. Sign in with your Apple ID, the download starts automatically, then approve the install in System Settings → Privacy & Security → Profiles. |
 
 ---
 
@@ -52,7 +53,7 @@ iRemote is a menu-bar app for macOS that turns Apple Siri Remote into a useful i
 2. Drag `iRemote.app` to your `/Applications/` folder.
 3. Launch it. The icon appears in your menu bar.
 
-The build is ad-hoc signed (not notarized). The first launch may prompt Gatekeeper; right-click the app and choose **Open**, then **Open** again on the confirmation dialog.
+The build is ad-hoc signed (not notarized), so the first time you open it macOS says it can't verify the app. On macOS 15 and later, right-click → Open no longer gets past this. Open **System Settings → Privacy & Security**, scroll down, and click **Open Anyway** next to the message about iRemote. The button stays there for about an hour after you try to open the app. On macOS 14, right-click the app, choose **Open**, then **Open** again.
 
 ### Option B — build from source
 
@@ -62,16 +63,19 @@ See [BUILDING.md](BUILDING.md).
 
 ## Setup
 
-The first time you launch iRemote, walk through the four prerequisites:
+The first time you launch iRemote, walk through these steps:
 
 1. **Pair the remote.** System Settings → Bluetooth → put the Siri Remote into pairing mode (hold MENU + Volume Up for ~5 s) → pair.
 2. **Install PacketLogger.** Download "Additional Tools for Xcode" (see [Requirements](#requirements)) and drag `PacketLogger.app` into one of the searched directories.
-3. **Install whisper.cpp.** `brew install whisper-cpp`. If your remote is an A1513, also run `brew install speex`.
+3. **Install whisper.cpp and the audio decoders.** `brew install whisper-cpp opus`. If your remote is an A1513, also run `brew install speex`.
 4. **Install the Apple Bluetooth Logging Profile.** Open the iRemote menu. The "Bluetooth Access" row tells you the current state. When it reads **"Setup needed"**, hover the row — it morphs into **"Install Bluetooth Profile…"** — and click it. Your browser opens Apple's direct download URL for `Bluetooth_macOS.mobileconfig`. Sign in with your Apple ID; the download starts automatically. Approve the install in System Settings → Privacy & Security → Profiles.
    - The profile is Apple-confidential and cannot be redistributed; iRemote points you at Apple's direct-download URL instead of bundling the file.
+   - **It expires after 3 days.** The profile's own consent text says so, and macOS removes it on its own (`DurationUntilRemoval` is 259200 seconds). When it's gone, the capture stays empty and the "Bluetooth Access" row reads **"Setup needed"** again; install it the same way. A previously downloaded copy also has a fixed removal date, so download a fresh one each time.
 5. **Grant Accessibility permission.** iRemote uses macOS's Accessibility APIs to read on-screen UI and post clicks. On first launch, macOS will surface a permission prompt — grant it in System Settings → Privacy & Security → Accessibility.
-6. **Download a Whisper model.** On first launch, iRemote's "Manage Whisper Models…" window opens. Pick a model — **Small** is the default and the best speed/accuracy balance for most users — and click the cloud-download icon. The model is cached at `~/.cache/whisper/`.
-7. **Calibrate the touchpad** (optional but recommended). iRemote menu → "Calibrate Touchpad…" → follow the on-screen instructions. Takes 10 seconds.
+6. **Approve the capture helper.** The first time iRemote starts capturing, macOS asks for your admin password once. iRemote uses it to install a small script at `/Library/PrivilegedHelperTools/iremote-capture-helper`, a root-owned copy of PacketLogger next to it, and a sudoers entry that lets your account run that one script without a password, because PacketLogger has to run as root. The script only starts and stops PacketLogger and checks for the Bluetooth profile, and only works on iRemote's own `/tmp/iremote-*` folders. [PRIVACY.md](PRIVACY.md) lists everything it installs and how to remove it.
+7. **Download a Whisper model.** On first launch, iRemote's "Manage Whisper Models…" window opens. Pick a model — **Small** is the default and the best speed/accuracy balance for most users — and click the cloud-download icon. The model is cached at `~/.cache/whisper/`.
+8. **Turn off macOS Dictation if you only want iRemote.** With macOS Dictation on, the remote's mic key can also start it, and macOS Dictation listens through the Mac's own microphone, not the remote's. Turn it off in System Settings → Keyboard → Dictation.
+9. **Calibrate the touchpad** (optional but recommended). iRemote menu → "Calibrate Touchpad…" → follow the on-screen instructions. Takes 10 seconds.
 
 ---
 
