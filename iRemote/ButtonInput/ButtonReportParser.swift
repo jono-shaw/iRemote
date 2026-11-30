@@ -17,10 +17,11 @@ enum ButtonReportParser {
         case 0x09: // Button
             return "Btn \(usage) \(edge)"
 
-        case 0x01: // Generic Desktop (X/Y axes — touchpad)
-            // Stay quiet on continuous axis spam; surface only edge-ish movements.
-            // Phase 1 doesn't need touchpad gestures.
-            return nil
+        case 0x01: // Generic Desktop
+            // The 1st-gen remote reports MENU as System App Menu (0x86) in
+            // its consumer report 0xFA. Stay quiet on everything else
+            // (X/Y axis spam).
+            return usage == 0x86 ? "Menu \(edge)" : nil
 
         case 0x07: // Keyboard
             return "Key 0x\(String(usage, radix: 16)) \(edge)"

@@ -142,8 +142,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard hidManager == nil else { return }
         do {
             let manager = HIDManager { [weak self] event in
-                Task { @MainActor in
-                    self?.handleHIDEvent(event)
+                // Same reason as the BLE path: a Task would wait for the
+                // default run-loop mode, so a MENU press could open the
+                // menu but never close it.
+                Self.performOnMainAllModes {
+                    MainActor.assumeIsolated {
+                        self?.handleHIDEvent(event)
+                    }
                 }
             }
             try manager.start()
@@ -152,6 +157,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         } catch {
             menuBar?.appendLog("Remote button diagnostics unavailable: \(error.localizedDescription)")
         }
+    }
+
+    private nonisolated static func performOnMainAllModes(_ block: @escaping @Sendable () -> Void) {
+        RunLoop.main.perform(inModes: [.default, .common, .eventTracking, .modalPanel], block: block)
     }
 
     private func handleHIDEvent(_ event: HIDEvent) {
@@ -174,9 +183,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func handleRemoteButton(_ text: String) {
         menuBar?.appendLog("Remote button: \(text)")
 
-        // The Siri/mic button comes through the macOS HID stack on this
-        // remote — the MENU button and touchpad do NOT (see
-        // handleRemoteBLEButton / handleTouchpadSample for those paths).
+        // The buttons come through the macOS HID stack on this remote, the
+        // touchpad position does not (see handleTouchpadSample). MENU is
+        // read here too so it keeps working when PacketLogger can't see
+        // the remote, for example after the Bluetooth profile expires.
+        if text.hasPrefix("Menu ") {
+            // Toggle on a release that follows a press. While the remote
+            // reconnects it can replay a lone release, which would
+            // otherwise flip the menu an extra time.
+            if text.contains("↓") {
+                hidMenuDown = true
+            } else if hidMenuDown {
+                hidMenuDown = false
+                toggleMenu(from: .hid)
+            }
+            return
+        }
         guard text.hasPrefix("Search/Siri") else { return }
 
         if text.contains("↓") {
@@ -229,12 +251,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // to alias 0x20. Touchpad clicks come through the touchpad
             // sample stream (byte 1 = 0x80), not the button stream.
             if released == 0x20 {
-                menuBar?.toggleMenu()
+                toggleMenu(from: .ble)
             }
         } else {
             lastBLEButtonPress = code
             menuBar?.appendLog(String(format: "Remote BLE button pressed: 0x%02X", code))
         }
+    }
+
+    /// MENU reaches iRemote twice when PacketLogger is capturing: once from
+    /// the HID stack and once from the BLE button report. Once HID has
+    /// delivered a MENU press, it owns MENU and the BLE copy is ignored.
+    /// Before that, a press from the other source within 0.4 s is taken as
+    /// the same press. PacketLogger alone still works for a macOS that
+    /// doesn't report MENU through HID.
+    private enum MenuSource { case hid, ble }
+    private var hidDeliversMenu = false
+    private var hidMenuDown = false
+    private var lastMenuToggle: (source: MenuSource, time: TimeInterval)?
+
+    private func toggleMenu(from source: MenuSource) {
+        let now = ProcessInfo.processInfo.systemUptime
+        if source == .hid {
+            hidDeliversMenu = true
+        } else if hidDeliversMenu {
+            return
+        }
+        if let last = lastMenuToggle, last.source != source, now - last.time < 0.4 {
+            return
+        }
+        lastMenuToggle = (source, now)
+        menuBar?.toggleMenu()
     }
 
     private func handleTouchpadSample(_ sample: RemoteTouchpadSample) {
