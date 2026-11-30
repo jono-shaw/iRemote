@@ -592,6 +592,13 @@ final class RemoteDictationService {
         return !currentFrames.isEmpty
     }
 
+    /// Feeds a voice frame that arrived some other way than the PacketLogger
+    /// capture (the HID-only probe) into the same utterance pipeline.
+    func ingestVoiceFrame(_ frame: RemoteVoiceFrame, onEvent: @escaping (RemoteListenerEvent) -> Void) {
+        if eventHandler == nil { eventHandler = onEvent }
+        handleRemoteVoiceFrame(frame)
+    }
+
     private func handleRemoteVoiceFrame(_ frame: RemoteVoiceFrame) {
         guard !frame.payload.isEmpty else { return }
 

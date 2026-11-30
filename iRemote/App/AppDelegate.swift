@@ -3,6 +3,13 @@ import AppKit
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
 
+    /// HID-only probe: a build whose bundle ID ends in `.hidprobe` never
+    /// starts PacketLogger. It logs every IOHIDManager input report from
+    /// the remote and feeds any voice frames found there to the decoder,
+    /// to see what the remote delivers without the capture helper, the
+    /// sudoers entry or Apple's Bluetooth logging profile.
+    nonisolated static let hidProbe = Bundle.main.bundleIdentifier?.hasSuffix(".hidprobe") == true
+
     private var menuBar: MenuBarController?
     private var remote: RemoteDictationService?
     private var injector: TextInjector?
@@ -68,6 +75,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self?.restartApp()
             }
         )
+
+        if Self.hidProbe {
+            injectResults = false
+            menuBar.setInjectionEnabled(false)
+            menuBar.setMode("HID probe")
+            menuBar.appendLog("HID probe: PacketLogger capture is off; logging every HID input report")
+            startRemoteButtonDiagnostics()
+            return
+        }
 
         // Profile monitor: surfaces a coloured Bluetooth-access row
         // in the menu. Two signals feed it — the authoritative helper
@@ -146,6 +162,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     self?.handleHIDEvent(event)
                 }
             }
+            manager.dumpRawReports = Self.hidProbe
             try manager.start()
             hidManager = manager
             menuBar?.appendLog("Remote button diagnostics: on")
@@ -165,11 +182,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // IOHIDManager — those arrive via BLE handle 0x0023 instead, see
             // handleTouchpadSample. Future remote variants might wire HID
             // axes, so we just ignore them here without crashing.
-            break
+            if Self.hidProbe {
+                menuBar?.appendLog("HID axis: \(event.text)")
+            }
         case .raw:
-            break
+            guard Self.hidProbe else { break }
+            menuBar?.appendLog("HID raw: \(event.text)")
+            if let report = event.report {
+                handleProbeReport(report, reportID: event.reportID)
+            }
         }
     }
+
+    /// Tries the handle 0x0023 layouts on a raw HID input report, both as
+    /// delivered and without a leading report ID byte. Voice frames go to
+    /// the decoder; buttons and touchpad are only logged, so the probe does
+    /// not move the cursor or open the menu twice next to a normal iRemote.
+    private func handleProbeReport(_ report: Data, reportID: UInt32) {
+        var candidates: [(offset: Int, value: Data)] = [(0, report)]
+        if reportID != 0, report.first == UInt8(truncatingIfNeeded: reportID) {
+            candidates.append((1, report.dropFirst()))
+        }
+        for candidate in candidates {
+            guard let decoded = RemotePklgVoiceMonitor.decode(notification: Data(candidate.value)) else { continue }
+            switch decoded {
+            case .button(let code):
+                menuBar?.appendLog(String(format: "  → 0x0023 button 0x%02X (offset %d)", code, candidate.offset))
+            case .touchpad(let sample):
+                menuBar?.appendLog("  → 0x0023 touchpad x=\(sample.x) y=\(sample.y) p=\(sample.pressure)\(sample.isClicked ? " click" : "") (offset \(candidate.offset))")
+            case .voice(let frame):
+                probeVoiceFrames += 1
+                menuBar?.appendLog("  → 0x0023 voice \(frame.codec.rawValue) \(frame.payload.count) bytes, frame \(probeVoiceFrames) (offset \(candidate.offset))")
+                remote?.ingestVoiceFrame(frame) { [weak self] event in
+                    MainActor.assumeIsolated { self?.handleRemoteEvent(event) }
+                }
+            }
+            return
+        }
+    }
+
+    private var probeVoiceFrames = 0
 
     private func handleRemoteButton(_ text: String) {
         menuBar?.appendLog("Remote button: \(text)")

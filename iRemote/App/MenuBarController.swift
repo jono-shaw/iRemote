@@ -22,7 +22,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     }
 
     static let logFilePath: URL = FileManager.default.temporaryDirectory
-        .appendingPathComponent("iRemote-probe.log")
+        .appendingPathComponent(AppDelegate.hidProbe ? "iRemote-hid-probe.log" : "iRemote-probe.log")
 
     private let statusItem: NSStatusItem
     private let menu = NSMenu()

@@ -12,12 +12,19 @@ struct HIDEvent: CustomStringConvertible {
     let text: String
     let axisX: Int?
     let axisY: Int?
+    /// For `.raw`: the input report exactly as IOKit delivered it
+    /// (starting with the report ID byte when the interface uses IDs).
+    let report: Data?
+    let reportID: UInt32
 
-    init(kind: Kind, text: String, axisX: Int? = nil, axisY: Int? = nil) {
+    init(kind: Kind, text: String, axisX: Int? = nil, axisY: Int? = nil,
+         report: Data? = nil, reportID: UInt32 = 0) {
         self.kind = kind
         self.text = text
         self.axisX = axisX
         self.axisY = axisY
+        self.report = report
+        self.reportID = reportID
     }
 
     var description: String {
@@ -88,6 +95,8 @@ final class HIDManager {
         let usagePage: Int
         let usage: Int
         let maxFeatureReportSize: Int
+        var label: String = ""
+        var reportCount = 0
         let reportBuffer: UnsafeMutablePointer<UInt8>
         let reportBufferSize: Int
         init(device: IOHIDDevice, productID: Int, usagePage: Int, usage: Int,
@@ -142,7 +151,16 @@ final class HIDManager {
 
         IOHIDManagerScheduleWithRunLoop(manager, CFRunLoopGetMain(), CFRunLoopMode.defaultMode.rawValue)
 
+        if dumpRawReports {
+            onEvent(HIDEvent(kind: .connected, text: "Input Monitoring before open: \(Self.listenAccessDescription())"))
+        }
         let result = IOHIDManagerOpen(manager, IOOptionBits(kIOHIDOptionsTypeNone))
+        if dumpRawReports {
+            onEvent(HIDEvent(kind: .connected, text: String(
+                format: "IOHIDManagerOpen → 0x%08X (%@); Input Monitoring now: %@",
+                UInt32(bitPattern: result), Self.ioReturnName(result), Self.listenAccessDescription()
+            )))
+        }
         // "Not permitted" means at least one remote interface needs Input
         // Monitoring. The others (including the vendor interface used for
         // the voice-stream request) still open, so keep running.
@@ -260,7 +278,12 @@ final class HIDManager {
             maxFeatureReportSize: maxFeature,
             bufferSize: max(512, maxInput)
         )
+        entry.label = String(format: "page 0x%04X/0x%02X", usagePage, usage)
         perDevice[DeviceKey(device)] = entry
+
+        if dumpRawReports {
+            logInterfaceDetails(device, label: entry.label, maxInput: maxInput, maxFeature: maxFeature)
+        }
 
         // Parsed HID values (Consumer-page buttons, generic-desktop axes).
         IOHIDDeviceRegisterInputValueCallback(device, { ctx, _, _, value in
@@ -273,10 +296,10 @@ final class HIDManager {
             device,
             entry.reportBuffer,
             entry.reportBufferSize,
-            { ctx, _, _, type, reportID, report, length in
+            { ctx, _, sender, type, reportID, report, length in
                 guard let ctx else { return }
                 Unmanaged<HIDManager>.fromOpaque(ctx).takeUnretainedValue()
-                    .handleRawReport(type: type, reportID: reportID, report: report, length: length)
+                    .handleRawReport(sender: sender, type: type, reportID: reportID, report: report, length: length)
             },
             Unmanaged.passUnretained(self).toOpaque()
         )
@@ -318,9 +341,20 @@ final class HIDManager {
         onEvent(HIDEvent(kind: .button, text: parsed))
     }
 
-    private func handleRawReport(type: IOHIDReportType, reportID: UInt32, report: UnsafePointer<UInt8>, length: CFIndex) {
+    private func handleRawReport(sender: UnsafeMutableRawPointer?, type: IOHIDReportType, reportID: UInt32,
+                                 report: UnsafePointer<UInt8>, length: CFIndex) {
         guard dumpRawReports else { return }
-        let display = min(length, 24)
+        var label = "page ?"
+        var index = 0
+        if let sender {
+            let device = Unmanaged<IOHIDDevice>.fromOpaque(sender).takeUnretainedValue()
+            if let entry = perDevice[DeviceKey(device)] {
+                entry.reportCount += 1
+                label = entry.label
+                index = entry.reportCount
+            }
+        }
+        let display = min(length, 32)
         var hex = ""
         for i in 0..<display { hex += String(format: "%02x ", report[i]) }
         if length > display { hex += "…" }
@@ -331,7 +365,71 @@ final class HIDManager {
         case kIOHIDReportTypeFeature: typeStr = "FEAT"
         default: typeStr = "?"
         }
-        onEvent(HIDEvent(kind: .raw, text: "\(typeStr) ID=\(hex2(reportID)) len=\(length) \(hex)"))
+        onEvent(HIDEvent(
+            kind: .raw,
+            text: "\(label) #\(index) \(typeStr) ID=\(hex2(reportID)) len=\(length) \(hex)",
+            report: Data(bytes: report, count: length),
+            reportID: reportID
+        ))
+    }
+
+    /// One-off description of a matched interface: its input reports by
+    /// ID, its report descriptor, and whether this process may open it.
+    /// `IOHIDDeviceOpen` on a device the manager already opened returns the
+    /// manager's result, so "not permitted" here means this interface is
+    /// the one that needs Input Monitoring.
+    private func logInterfaceDetails(_ device: IOHIDDevice, label: String, maxInput: Int, maxFeature: Int) {
+        let transport = stringProp(device, kIOHIDTransportKey) ?? "?"
+        var inputBits: [UInt32: Int] = [:]
+        var usages: [String] = []
+        if let elements = IOHIDDeviceCopyMatchingElements(device, nil, IOOptionBits(kIOHIDOptionsTypeNone)) as? [IOHIDElement] {
+            for element in elements {
+                let type = IOHIDElementGetType(element)
+                guard type == kIOHIDElementTypeInput_Misc || type == kIOHIDElementTypeInput_Button
+                        || type == kIOHIDElementTypeInput_Axis || type == kIOHIDElementTypeInput_ScanCodes else { continue }
+                let id = IOHIDElementGetReportID(element)
+                let bits = Int(IOHIDElementGetReportSize(element)) * Int(IOHIDElementGetReportCount(element))
+                inputBits[id, default: 0] += bits
+                let page = IOHIDElementGetUsagePage(element)
+                let usage = IOHIDElementGetUsage(element)
+                if usages.count < 12 {
+                    usages.append(String(format: "%X:%X", page, usage))
+                }
+            }
+        }
+        let reports = inputBits.keys.sorted().map { id in
+            String(format: "ID 0x%02X = %d bytes", id, (inputBits[id]! + 7) / 8)
+        }.joined(separator: ", ")
+        let openResult = IOHIDDeviceOpen(device, IOOptionBits(kIOHIDOptionsTypeNone))
+        onEvent(HIDEvent(kind: .connected, text: String(
+            format: "%@ transport=%@ maxInput=%d maxFeature=%d inputs: %@ usages: %@ open → %@",
+            label, transport, maxInput, maxFeature,
+            reports.isEmpty ? "none" : reports,
+            usages.joined(separator: " "),
+            Self.ioReturnName(openResult)
+        )))
+        if let descriptor = IOHIDDeviceGetProperty(device, kIOHIDReportDescriptorKey as CFString) as? Data {
+            let hex = descriptor.map { String(format: "%02x", $0) }.joined(separator: " ")
+            onEvent(HIDEvent(kind: .connected, text: "\(label) report descriptor (\(descriptor.count) bytes): \(hex)"))
+        }
+    }
+
+    private static func listenAccessDescription() -> String {
+        let access = IOHIDCheckAccess(kIOHIDRequestTypeListenEvent)
+        switch access {
+        case kIOHIDAccessTypeGranted: return "granted"
+        case kIOHIDAccessTypeDenied: return "denied"
+        default: return "not decided"
+        }
+    }
+
+    private static func ioReturnName(_ result: IOReturn) -> String {
+        switch result {
+        case kIOReturnSuccess: return "ok"
+        case kIOReturnNotPermitted: return "not permitted (needs Input Monitoring)"
+        case kIOReturnExclusiveAccess: return "exclusive access (another client holds it)"
+        default: return String(format: "0x%08X", UInt32(bitPattern: result))
+        }
     }
 
     // MARK: - Helpers
