@@ -29,6 +29,15 @@ struct RemoteVoiceFrame: Sendable {
     let payload: Data
 }
 
+/// One decoded handle 0x0023 notification. The same bytes reach iRemote
+/// two ways: from PacketLogger's HCI capture, and (if macOS forwards the
+/// report) as an IOHIDManager input report on the remote's vendor interface.
+enum RemoteNotification: Sendable {
+    case button(UInt8)
+    case touchpad(RemoteTouchpadSample)
+    case voice(RemoteVoiceFrame)
+}
+
 final class RemotePklgVoiceMonitor {
     private struct InflightPDU {
         var attHandle: UInt16
@@ -217,14 +226,20 @@ final class RemotePklgVoiceMonitor {
         guard pdu.attHandle == Self.voiceAttHandle else { return }
         guard pdu.valueTruncated == 0 else { return }
 
-        let value = pdu.collected
+        switch Self.decode(notification: pdu.collected) {
+        case .button(let code)?: onButton?(code)
+        case .touchpad(let sample)?: onTouchpad?(sample)
+        case .voice(let frame)?: onFrame(frame)
+        case nil: break
+        }
+    }
 
+    /// Decodes a complete handle 0x0023 notification value.
+    static func decode(notification value: Data) -> RemoteNotification? {
         // Button report: 2 bytes, byte 0 == 0x00. Byte 1 carries the button
         // code/bitmap (0x20 = MENU press, 0x00 = release).
         if value.count == 2, value[value.startIndex] == 0x00 {
-            let code = value[value.startIndex + 1]
-            onButton?(code)
-            return
+            return .button(value[value.startIndex + 1])
         }
 
         // Touchpad report: 13 bytes, byte 0 == 0x01.
@@ -244,18 +259,15 @@ final class RemotePklgVoiceMonitor {
             let x = (UInt16(value[base + 6]) << 8) | UInt16(value[base + 7])
             let y = (UInt16(value[base + 8]) << 8) | UInt16(value[base + 9])
             let pressure = (UInt16(value[base + 10]) << 8) | UInt16(value[base + 11])
-            onTouchpad?(RemoteTouchpadSample(
+            return .touchpad(RemoteTouchpadSample(
                 x: x,
                 y: y,
                 pressure: pressure,
                 isClicked: isClicked
             ))
-            return
         }
 
-        if let frame = Self.voiceFrame(fromNotification: value) {
-            onFrame(frame)
-        }
+        return voiceFrame(fromNotification: value).map { .voice($0) }
     }
 
     /// Decodes a complete handle 0x0023 notification value into a voice
