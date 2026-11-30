@@ -25,7 +25,10 @@ iRemote is a menu-bar app for macOS that turns Apple Siri Remote into a useful i
 ### Hardware
 
 - An Apple Silicon Mac running **macOS 14 (Sonoma)** or later.
-- An **Apple TV Siri Remote (1st generation)** — the silver one with a touchpad on the top half.
+- An **Apple TV Siri Remote (1st generation)** — the black one with a glass touch surface on the top half. Both models work:
+  - **A1962** (shipped with the Apple TV 4K, 2017; white ring around the MENU button). Sends Opus audio.
+  - **A1513** (shipped with the Apple TV HD, 2015). Sends Speex audio, and only starts streaming when the host asks for it; iRemote sends that request each time you press Siri. Needs `brew install speex`.
+  - iRemote's log names the model when the remote connects (`Siri Remote A1513` or `Siri Remote A1962`).
   - 2nd generation and later remotes are not currently supported; they use a different BLE protocol that this project does not decode. Future updates will support them.
 - The remote must be paired to your Mac in System Settings → Bluetooth like any other Bluetooth peripheral.
 
@@ -36,6 +39,7 @@ iRemote is a menu-bar app for macOS that turns Apple Siri Remote into a useful i
 | **macOS 14+** | Modern AppKit + AX APIs used by the focus driver. | Built-in. |
 | **PacketLogger** | Apple's Bluetooth packet-capture CLI; how iRemote sees the remote's BLE traffic. | Bundled with Apple's [Additional Tools for Xcode](https://developer.apple.com/download/all/?q=additional%20tools). Install the `.dmg`, then drag `PacketLogger.app` to `/Applications/` (or `~/Downloads/`, `~/Applications/` — iRemote searches all four). |
 | **whisper.cpp `whisper-cli`** | Local transcription. | `brew install whisper-cpp` (Apple Silicon: `/opt/homebrew/bin/whisper-cli`). |
+| **libspeex** (A1513 remote only) | Decodes the A1513's Speex audio. The A1962 sends Opus and does not need it. | `brew install speex` |
 | **Bluetooth Logging Profile** | Apple's diagnostic profile that grants PacketLogger access to private BLE traffic. **Without it iRemote cannot see remote events.** | iRemote opens [Apple's direct download link](https://developer.apple.com/services-account/download?path=/OS_X/OS_X_Logs/Bluetooth_macOS.mobileconfig) for you when the profile is missing — just click "Install Bluetooth Profile…" in the iRemote menu. Sign in with your Apple ID, the download starts automatically, then approve the install in System Settings → Privacy & Security → Profiles. |
 
 ---
@@ -62,7 +66,7 @@ The first time you launch iRemote, walk through the four prerequisites:
 
 1. **Pair the remote.** System Settings → Bluetooth → put the Siri Remote into pairing mode (hold MENU + Volume Up for ~5 s) → pair.
 2. **Install PacketLogger.** Download "Additional Tools for Xcode" (see [Requirements](#requirements)) and drag `PacketLogger.app` into one of the searched directories.
-3. **Install whisper.cpp.** `brew install whisper-cpp`.
+3. **Install whisper.cpp.** `brew install whisper-cpp`. If your remote is an A1513, also run `brew install speex`.
 4. **Install the Apple Bluetooth Logging Profile.** Open the iRemote menu. The "Bluetooth Access" row tells you the current state. When it reads **"Setup needed"**, hover the row — it morphs into **"Install Bluetooth Profile…"** — and click it. Your browser opens Apple's direct download URL for `Bluetooth_macOS.mobileconfig`. Sign in with your Apple ID; the download starts automatically. Approve the install in System Settings → Privacy & Security → Profiles.
    - The profile is Apple-confidential and cannot be redistributed; iRemote points you at Apple's direct-download URL instead of bundling the file.
 5. **Grant Accessibility permission.** iRemote uses macOS's Accessibility APIs to read on-screen UI and post clicks. On first launch, macOS will surface a permission prompt — grant it in System Settings → Privacy & Security → Accessibility.
@@ -132,4 +136,4 @@ iRemote stands on the shoulders of:
 
 - The [whisper.cpp](https://github.com/ggerganov/whisper.cpp) project for excellent on-device transcription.
 - The macOS Bluetooth stack and Apple's PacketLogger tool for making BLE diagnostics tractable.
-- Years of community reverse-engineering work on the Siri Remote's HID and BLE protocols.
+- Years of community reverse-engineering work on the Siri Remote's HID and BLE protocols — in particular [The1TrueJoe/siri-remote](https://github.com/The1TrueJoe/siri-remote) and [VibeRemote](https://github.com/mmmmmmarcus/VibeRemote), whose notes documented the A1513's Speex format and the `0x98` stream-start request.

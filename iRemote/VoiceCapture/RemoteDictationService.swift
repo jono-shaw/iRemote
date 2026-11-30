@@ -6,7 +6,8 @@ struct RemoteDictationResult {
     let processedWavPath: String?
     let workDir: String?
     let rawOutput: String
-    let opusFrameCount: Int
+    let voiceFrameCount: Int
+    let voiceCodec: RemoteVoiceCodec?
 }
 
 enum RemoteListenerEvent {
@@ -186,10 +187,14 @@ final class RemoteDictationService {
     private let launchDaemonPlistPath = "/Library/LaunchDaemons/com.iremote.packetlogger.plist"
     private let captureHelperPath = "/usr/local/bin/iremote-capture-helper"
     private let sudoersPath = "/etc/sudoers.d/iremote-packetlogger"
-    private let extractorPath = "/tmp/extract-remote-opus"
+    private let extractorPath = "/tmp/extract-remote-opus-v2"
     private let decoderPath = "/tmp/decode-remote-opus-v3"
+    private let speexDecoderPath = "/tmp/decode-remote-speex-v1"
     private let rollingWorkDir = "/tmp/iremote-window-live"
     private var currentFrames: [Data] = []
+    /// Codec of the frames in `currentFrames`; set by the first frame of
+    /// an utterance.
+    private var currentCodec: RemoteVoiceCodec?
     private var micButtonHeld = false
     private var voiceMonitor: RemotePklgVoiceMonitor?
     private var streamFinalizeTask: Task<Void, Never>?
@@ -318,6 +323,10 @@ final class RemoteDictationService {
         } else {
             lines.append("Model: missing \(URL(fileURLWithPath: whisperModelPath).lastPathComponent)")
         }
+
+        lines.append(Self.speexHeaderPath() != nil
+                     ? "Speex decoder (Siri Remote A1513): ready"
+                     : "Speex decoder (Siri Remote A1513 only): brew install speex")
 
         lines.append(FileManager.default.isExecutableFile(atPath: captureHelperPath)
                      ? "Remote trigger helper: installed"
@@ -456,6 +465,7 @@ final class RemoteDictationService {
             try? FileManager.default.removeItem(atPath: rollingWorkDir)
         }
         currentFrames.removeAll()
+        currentCodec = nil
         eventHandler?(.stopped)
     }
 
@@ -541,11 +551,18 @@ final class RemoteDictationService {
         return !currentFrames.isEmpty
     }
 
-    private func handleRemoteVoiceFrame(_ frame: Data) {
-        guard !frame.isEmpty else { return }
+    private func handleRemoteVoiceFrame(_ frame: RemoteVoiceFrame) {
+        guard !frame.payload.isEmpty else { return }
 
         let wasEmpty = currentFrames.isEmpty
-        currentFrames.append(frame)
+        if wasEmpty {
+            currentCodec = frame.codec
+        } else if currentCodec != frame.codec {
+            // One remote never mixes codecs; a mismatch means a second
+            // remote is talking at the same time. Keep the first stream.
+            return
+        }
+        currentFrames.append(frame.payload)
         if wasEmpty, !finalizeArmed {
             // Only emit .recording for a fresh utterance — not for late
             // PacketLogger flushes arriving after mic release.
@@ -605,7 +622,8 @@ final class RemoteDictationService {
             processedWavPath: nil,
             workDir: workDir,
             rawOutput: output,
-            opusFrameCount: 0
+            voiceFrameCount: 0,
+            voiceCodec: nil
         )
     }
 
@@ -619,11 +637,13 @@ final class RemoteDictationService {
         isFinalizing = true
         finalizeArmed = false
         let frames = currentFrames
+        let codec = currentCodec ?? .opus
         currentFrames.removeAll()
+        currentCodec = nil
         eventHandler?(.transcribing)
 
         do {
-            let result = try await transcribe(opusFrames: frames)
+            let result = try await transcribe(frames: frames, codec: codec)
             eventHandler?(.result(result))
         } catch {
             eventHandler?(.failed(error.localizedDescription))
@@ -631,9 +651,9 @@ final class RemoteDictationService {
         isFinalizing = false
     }
 
-    private func transcribe(opusFrames: [Data]) async throws -> RemoteDictationResult {
+    private func transcribe(frames: [Data], codec: RemoteVoiceCodec) async throws -> RemoteDictationResult {
         let projectRoot = self.projectRoot
-        let decoderPath = self.decoderPath
+        let decoderPath = codec == .speex ? self.speexDecoderPath : self.decoderPath
         let whisperCLIPath = self.whisperCLIPath
         let whisperModelPath = self.whisperModelPath
         let language = self.language
@@ -643,15 +663,20 @@ final class RemoteDictationService {
             let workDir = "/tmp/iremote-utt-\(runID)"
             try FileManager.default.createDirectory(atPath: workDir, withIntermediateDirectories: true)
 
-            let opusPath = "\(workDir)/remote-opus.bin"
+            let framesPath = "\(workDir)/remote-\(codec.rawValue).bin"
             let wavPath = "\(workDir)/remote-raw.wav"
             let processedWavPath = "\(workDir)/remote-voice.wav"
             let whisperWavPath = "\(workDir)/remote-whisper.wav"
             let transcriptPath = "\(workDir)/transcript.txt"
 
-            try Self.writeLengthPrefixedOpus(opusFrames, to: opusPath)
-            try Self.ensureDecoderCompiled(projectRoot: projectRoot, decoderPath: decoderPath)
-            _ = try Self.runExecutable(decoderPath, arguments: [opusPath, wavPath])
+            try Self.writeLengthPrefixedFrames(frames, to: framesPath)
+            switch codec {
+            case .opus:
+                try Self.ensureDecoderCompiled(projectRoot: projectRoot, decoderPath: decoderPath)
+            case .speex:
+                try Self.ensureSpeexDecoderCompiled(projectRoot: projectRoot, decoderPath: decoderPath)
+            }
+            _ = try Self.runExecutable(decoderPath, arguments: [framesPath, wavPath])
 
             let inputForWhisper = try Self.prepareAudioForWhisper(
                 rawWavPath: wavPath,
@@ -682,7 +707,8 @@ final class RemoteDictationService {
                 transcriptPath: transcriptPath,
                 whisperModelPath: whisperModelPath,
                 language: language,
-                opusFrameCount: opusFrames.count
+                voiceFrameCount: frames.count,
+                voiceCodec: codec
             )
             Self.pruneUtteranceDirs(maxCount: 8)
 
@@ -696,7 +722,8 @@ final class RemoteDictationService {
                 processedWavPath: inputForWhisper == wavPath ? nil : inputForWhisper,
                 workDir: workDir,
                 rawOutput: rawTranscript,
-                opusFrameCount: opusFrames.count
+                voiceFrameCount: frames.count,
+                voiceCodec: codec
             )
         }.value
     }
@@ -1036,7 +1063,8 @@ final class RemoteDictationService {
             transcriptPath: transcriptPath,
             whisperModelPath: whisperModelPath,
             language: language,
-            opusFrameCount: 0
+            voiceFrameCount: 0,
+            voiceCodec: .opus
         )
         guard !cleaned.isEmpty else {
             throw RemoteDictationServiceError.emptyTranscript("No transcript produced")
@@ -1047,7 +1075,8 @@ final class RemoteDictationService {
             processedWavPath: inputForWhisper == wavPath ? nil : inputForWhisper,
             workDir: workDir,
             rawOutput: rawTranscript,
-            opusFrameCount: 0
+            voiceFrameCount: 0,
+            voiceCodec: .opus
         )
     }
 
@@ -1058,7 +1087,8 @@ final class RemoteDictationService {
         transcriptPath: String,
         whisperModelPath: String,
         language: String,
-        opusFrameCount: Int
+        voiceFrameCount: Int,
+        voiceCodec: RemoteVoiceCodec
     ) throws {
         let latestDir = URL(fileURLWithPath: projectRoot)
             .appendingPathComponent("build")
@@ -1085,7 +1115,8 @@ final class RemoteDictationService {
             "raw=\(rawWavPath)",
             "voice=\(processedWavPath ?? rawWavPath)",
             "voice_filter=\(Self.voiceProcessingFilter())",
-            "opus_frames=\(opusFrameCount)",
+            "voice_codec=\(voiceCodec.rawValue)",
+            "voice_frames=\(voiceFrameCount)",
         ].joined(separator: "\n") + "\n"
         try modelInfo.write(to: latestDir.appendingPathComponent("model.txt"), atomically: true, encoding: .utf8)
     }
@@ -1194,7 +1225,36 @@ final class RemoteDictationService {
         )
     }
 
-    private nonisolated static func writeLengthPrefixedOpus(_ frames: [Data], to path: String) throws {
+    /// Header search path for libspeex, which only the A1513 needs.
+    private nonisolated static func speexHeaderPath() -> String? {
+        ["/opt/homebrew", "/usr/local"].first {
+            FileManager.default.fileExists(atPath: "\($0)/include/speex/speex.h")
+        }
+    }
+
+    private nonisolated static func ensureSpeexDecoderCompiled(projectRoot: String, decoderPath: String) throws {
+        if FileManager.default.isExecutableFile(atPath: decoderPath) {
+            return
+        }
+        guard let prefix = speexHeaderPath() else {
+            throw RemoteDictationServiceError.missingTool(
+                "This Siri Remote (A1513) sends Speex audio. Install the decoder library with: brew install speex"
+            )
+        }
+        _ = try runExecutable(
+            "/usr/bin/clang",
+            arguments: [
+                "\(projectRoot)/Tools/decode-remote-speex.c",
+                "-lspeex",
+                "-I\(prefix)/include",
+                "-L\(prefix)/lib",
+                "-o",
+                decoderPath,
+            ]
+        )
+    }
+
+    private nonisolated static func writeLengthPrefixedFrames(_ frames: [Data], to path: String) throws {
         var out = Data()
         for frame in frames {
             guard frame.count <= UInt16.max else { continue }

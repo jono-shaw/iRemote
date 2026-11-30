@@ -13,6 +13,22 @@ struct RemoteTouchpadSample: Sendable {
     var isTouching: Bool { pressure > 0 }
 }
 
+/// Which codec a remote's microphone frames use. The two 1st-gen models
+/// share handle 0x0023 but not the voice format (see `SiriRemoteModel`).
+enum RemoteVoiceCodec: String, Sendable {
+    /// A1962 (PID 0x026D): 101-byte notifications carrying one Opus frame.
+    case opus
+    /// A1513 (PID 0x0266): 82-byte notifications carrying one 70-byte
+    /// Speex wideband frame (20 ms at 16 kHz).
+    case speex
+}
+
+/// One microphone frame pulled out of a handle 0x0023 notification.
+struct RemoteVoiceFrame: Sendable {
+    let codec: RemoteVoiceCodec
+    let payload: Data
+}
+
 final class RemotePklgVoiceMonitor {
     private struct InflightPDU {
         var attHandle: UInt16
@@ -26,6 +42,9 @@ final class RemotePklgVoiceMonitor {
     private static let hidReportLength = 101
     private static let voicePacketLengthOffset = 6
     private static let voicePacketPayloadOffset = 7
+    private static let speexReportLength = 82
+    private static let speexPayloadOffset = 2
+    private static let speexLengthOffset = 72
 
     private let filePath: String
     private var cursor = 0
@@ -43,14 +62,14 @@ final class RemotePklgVoiceMonitor {
     }
 
     /// Starts polling the pklg file. Three event categories on handle 0x0023:
-    /// - Voice frames (~101 bytes, byte0 unconstrained): `onFrame` with the
-    ///   extracted Opus payload (legacy behaviour).
+    /// - Voice frames: `onFrame` with the extracted codec payload — Opus
+    ///   from 101-byte A1962 reports, Speex from 82-byte A1513 reports.
     /// - Button reports (2 bytes, byte0 == 0x00): `onButton(code)` where code
     ///   is byte 1 (0x20 = MENU pressed, 0x00 = released).
     /// - Touchpad reports (13 bytes, byte0 == 0x01): `onTouchpad(sample)`.
     func start(
         onBytes: ((Int) -> Void)? = nil,
-        onFrame: @escaping (Data) -> Void,
+        onFrame: @escaping (RemoteVoiceFrame) -> Void,
         onButton: (@Sendable (UInt8) -> Void)? = nil,
         onTouchpad: (@Sendable (RemoteTouchpadSample) -> Void)? = nil
     ) {
@@ -75,7 +94,7 @@ final class RemotePklgVoiceMonitor {
 
     private func readAvailableFrames(
         onBytes: ((Int) -> Void)?,
-        onFrame: (Data) -> Void,
+        onFrame: (RemoteVoiceFrame) -> Void,
         onButton: ((UInt8) -> Void)? = nil,
         onTouchpad: ((RemoteTouchpadSample) -> Void)? = nil
     ) {
@@ -114,7 +133,7 @@ final class RemotePklgVoiceMonitor {
 
     private func parseACL(
         _ payload: Data,
-        onFrame: (Data) -> Void,
+        onFrame: (RemoteVoiceFrame) -> Void,
         onButton: ((UInt8) -> Void)? = nil,
         onTouchpad: ((RemoteTouchpadSample) -> Void)? = nil
     ) {
@@ -140,7 +159,7 @@ final class RemotePklgVoiceMonitor {
         _ aclData: Data,
         connHandle: UInt16,
         aclLenWire: Int,
-        onFrame: (Data) -> Void,
+        onFrame: (RemoteVoiceFrame) -> Void,
         onButton: ((UInt8) -> Void)? = nil,
         onTouchpad: ((RemoteTouchpadSample) -> Void)? = nil
     ) {
@@ -175,7 +194,7 @@ final class RemotePklgVoiceMonitor {
     private func parseACLContinuation(
         _ aclData: Data,
         connHandle: UInt16,
-        onFrame: (Data) -> Void,
+        onFrame: (RemoteVoiceFrame) -> Void,
         onButton: ((UInt8) -> Void)? = nil,
         onTouchpad: ((RemoteTouchpadSample) -> Void)? = nil
     ) {
@@ -187,7 +206,7 @@ final class RemotePklgVoiceMonitor {
 
     private func completeIfReady(
         connHandle: UInt16,
-        onFrame: (Data) -> Void,
+        onFrame: (RemoteVoiceFrame) -> Void,
         onButton: ((UInt8) -> Void)? = nil,
         onTouchpad: ((RemoteTouchpadSample) -> Void)? = nil
     ) {
@@ -234,16 +253,36 @@ final class RemotePklgVoiceMonitor {
             return
         }
 
-        // Voice frame: 101 bytes with Apple-private framing. Existing path.
-        guard pdu.pduTotalLen >= 100, value.count >= Self.hidReportLength else { return }
-        guard value.count > Self.voicePacketPayloadOffset else { return }
+        if let frame = Self.voiceFrame(fromNotification: value) {
+            onFrame(frame)
+        }
+    }
 
-        let packetLength = Int(value[value.startIndex + Self.voicePacketLengthOffset])
-        let payloadStart = value.startIndex + Self.voicePacketPayloadOffset
+    /// Decodes a complete handle 0x0023 notification value into a voice
+    /// frame, or nil if it is not one.
+    ///
+    /// A1962 Opus report, 101 bytes:
+    ///   `[0x10][buttons][level u16][seq u16][len][Opus frame][filler]`
+    ///
+    /// A1513 Speex report, 82 bytes:
+    ///   `[0x10][buttons][70-byte Speex WB frame][len u16 LE = 70][4 bytes][stream time f32 LE]`
+    static func voiceFrame(fromNotification value: Data) -> RemoteVoiceFrame? {
+        let base = value.startIndex
+
+        if value.count == speexReportLength, value[base] == 0x10 {
+            let length = Int(value[base + speexLengthOffset])
+                | (Int(value[base + speexLengthOffset + 1]) << 8)
+            guard length > 0, speexPayloadOffset + length <= speexLengthOffset else { return nil }
+            let start = base + speexPayloadOffset
+            return RemoteVoiceFrame(codec: .speex, payload: value.subdata(in: start..<(start + length)))
+        }
+
+        guard value.count >= hidReportLength else { return nil }
+        let packetLength = Int(value[base + voicePacketLengthOffset])
+        let payloadStart = base + voicePacketPayloadOffset
         let packetEnd = payloadStart + packetLength
-        guard packetLength > 0, packetEnd <= value.endIndex else { return }
-
-        onFrame(value.subdata(in: payloadStart..<packetEnd))
+        guard packetLength > 0, packetEnd <= value.endIndex else { return nil }
+        return RemoteVoiceFrame(codec: .opus, payload: value.subdata(in: payloadStart..<packetEnd))
     }
 
     private static func be32(_ d: Data, _ offset: Int) -> UInt32 {

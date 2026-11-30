@@ -10,6 +10,7 @@ This document covers a developer build. End users should grab a pre-built binary
 - The same runtime dependencies the app expects at launch:
   - PacketLogger (Additional Tools for Xcode).
   - whisper.cpp's `whisper-cli` (`brew install whisper-cpp`).
+  - libspeex (`brew install speex`), needed only for the A1513 remote's Speex audio.
   - The Apple Bluetooth Logging Profile (see [README.md](README.md#requirements)).
 
 ## Building

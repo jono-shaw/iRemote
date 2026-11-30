@@ -8,6 +8,11 @@
 // public rotating logs redact the first value bytes of HID voice notifications;
 // this tool detects that case and refuses to emit unusable Opus.
 //
+// Two remotes are handled:
+//   - A1962 (PID 0x026D): 101-byte notifications carrying Opus (--out).
+//   - A1513 (PID 0x0266): 82-byte notifications carrying Speex wideband
+//     (--speex-out, decode with decode-remote-speex.c).
+//
 // Build:
 //   swiftc -module-cache-path /private/tmp/iremote-swift-cache \
 //     Tools/extract-remote-opus.swift -o /tmp/extract-remote-opus
@@ -26,15 +31,19 @@ let voiceAttHandle: UInt16 = 0x0023
 let hidReportLength = 101
 let voicePacketLengthOffset = 6
 let voicePacketPayloadOffset = 7
+let speexReportLength = 82
+let speexPayloadOffset = 2
+let speexLengthOffset = 72
 
 guard CommandLine.arguments.count >= 2 else {
-    fputs("usage: extract-remote-opus <file.pklg> [--out /tmp/iremote-remote-opus.bin] [--raw-hid-out /tmp/remote-hid.bin] [--header-bytes N]\n", stderr)
+    fputs("usage: extract-remote-opus <file.pklg> [--out /tmp/iremote-remote-opus.bin] [--speex-out /tmp/iremote-remote-speex.bin] [--raw-hid-out /tmp/remote-hid.bin] [--header-bytes N]\n", stderr)
     exit(2)
 }
 
 let inputPath = CommandLine.arguments[1]
 var outPath = "/tmp/iremote-remote-opus.bin"
 var rawHIDOutPath: String?
+var speexOutPath: String?
 var forcedHeaderBytes: Int?
 
 var args = Array(CommandLine.arguments.dropFirst(2))
@@ -47,6 +56,13 @@ while let arg = args.first {
             exit(2)
         }
         outPath = value
+        args.removeFirst()
+    case "--speex-out":
+        guard let value = args.first else {
+            fputs("missing value after --speex-out\n", stderr)
+            exit(2)
+        }
+        speexOutPath = value
         args.removeFirst()
     case "--raw-hid-out":
         guard let value = args.first else {
@@ -91,6 +107,17 @@ if let rawHIDOutPath {
 }
 defer { try? rawHIDOut?.close() }
 
+var speexOut: FileHandle?
+if let speexOutPath {
+    FileManager.default.createFile(atPath: speexOutPath, contents: nil)
+    speexOut = FileHandle(forWritingAtPath: speexOutPath)
+    if speexOut == nil {
+        fputs("failed to open \(speexOutPath)\n", stderr)
+        exit(1)
+    }
+}
+defer { try? speexOut?.close() }
+
 func be32(_ d: Data, _ offset: Int) -> UInt32 {
     (UInt32(d[offset]) << 24) | (UInt32(d[offset + 1]) << 16) | (UInt32(d[offset + 2]) << 8) | UInt32(d[offset + 3])
 }
@@ -124,6 +151,7 @@ var aclRecords = 0
 var starts = 0
 var continuations = 0
 var completedVoice: [CompletedPDU] = []
+var completedSpeex: [CompletedPDU] = []
 var inflight: [UInt16: InflightPDU] = [:]
 
 func completeIfReady(connHandle: UInt16) {
@@ -131,13 +159,18 @@ func completeIfReady(connHandle: UInt16) {
     guard pdu.collected.count + pdu.valueTruncated >= pdu.valueExpected else { return }
     inflight.removeValue(forKey: connHandle)
 
-    guard pdu.attHandle == voiceAttHandle, pdu.pduTotalLen >= 100 else { return }
-    completedVoice.append(CompletedPDU(
+    guard pdu.attHandle == voiceAttHandle else { return }
+    let completed = CompletedPDU(
         attHandle: pdu.attHandle,
         totalLen: pdu.pduTotalLen,
         value: pdu.collected,
         truncatedBytes: pdu.valueTruncated
-    ))
+    )
+    if pdu.pduTotalLen >= 100 {
+        completedVoice.append(completed)
+    } else if pdu.pduTotalLen == 3 + speexReportLength {
+        completedSpeex.append(completed)
+    }
 }
 
 var cursor = 0
@@ -250,6 +283,26 @@ for pdu in completedVoice {
     emittedBytes += opus.count
 }
 
+var speexRedacted = 0
+var speexEmitted = 0
+var speexEmittedBytes = 0
+for pdu in completedSpeex {
+    if pdu.truncatedBytes > 0 {
+        speexRedacted += 1
+        continue
+    }
+    let v = pdu.value
+    guard v.count == speexReportLength, v[0] == 0x10 else { continue }
+    let length = Int(le16(v, speexLengthOffset))
+    guard length > 0, speexPayloadOffset + length <= speexLengthOffset else { continue }
+    speexEmitted += 1
+    speexEmittedBytes += length
+    if let speexOut {
+        appendBE16(UInt16(length), to: speexOut)
+        try? speexOut.write(contentsOf: v.subdata(in: speexPayloadOffset..<(speexPayloadOffset + length)))
+    }
+}
+
 print("records: \(records)")
 print("acl records: \(aclRecords)")
 print("acl starts: \(starts)")
@@ -259,6 +312,10 @@ print("redacted voice PDUs: \(redacted)")
 print("too-short voice PDUs: \(tooShort)")
 print("opus frames emitted: \(emitted)")
 print("opus bytes emitted: \(emittedBytes)")
+print("speex voice PDUs (A1513): \(completedSpeex.count)")
+print("redacted speex voice PDUs: \(speexRedacted)")
+print("speex frames found: \(speexEmitted)")
+print("speex bytes found: \(speexEmittedBytes)")
 if let forcedHeaderBytes {
     print("opus extraction: forced header skip \(forcedHeaderBytes) byte(s)")
 } else {
@@ -267,6 +324,17 @@ if let forcedHeaderBytes {
 print("output: \(outPath)")
 if let rawHIDOutPath {
     print("raw HID output: \(rawHIDOutPath)")
+}
+if let speexOutPath {
+    print("speex output: \(speexOutPath)")
+}
+
+if emitted == 0, speexEmitted > 0 {
+    if speexOutPath == nil {
+        fputs("remote mic audio is Speex (Siri Remote A1513); rerun with --speex-out to write it.\n", stderr)
+        exit(1)
+    }
+    exit(0)
 }
 
 if emitted == 0 {
